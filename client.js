@@ -33,6 +33,15 @@ function parseCookie(text) {
   return jar;
 }
 
+export function webSession(cookie) {
+  const jar = parseCookie(cookie);
+  const selected = {};
+  for (const key of ["MUSIC_U", "__csrf", "NMTID"]) {
+    if (jar[key] && !/[\r\n]/.test(jar[key])) selected[key] = jar[key];
+  }
+  return selected;
+}
+
 export function session() {
   return host.storage.get("cookies") || {};
 }

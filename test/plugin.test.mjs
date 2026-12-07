@@ -486,3 +486,79 @@ test('MV menu shows a message without opening a browser when no MV exists', asyn
   const { menuAction } = await import('../index.js');
   assert.deepEqual(await menuAction({ id: 'open-mv', track: { id: '42' } }), { toast: '这首歌没有可打开的 MV' });
 });
+
+test('web sign-in verifies the official session before storing selected cookies', async (t) => {
+  const { calls, storage } = mockHost(t, accountResponse(66));
+  const opened = [];
+  globalThis.host.setting = key => key === 'loginMethod' ? 'web' : '';
+  globalThis.host.webSignIn = async options => {
+    opened.push(options);
+    assert.equal(storage.get('cookies'), null);
+    return { cookie: 'analytics=mock-ignored; MUSIC_U=mock-approved; __csrf=mock-csrf' };
+  };
+  const { signIn } = await import('../index.js');
+  assert.equal((await signIn()).id, '66');
+  assert.deepEqual(opened, [{ url: 'https://music.163.com/', cookiesOf: 'https://music.163.com/', until: ['MUSIC_U'] }]);
+  assert.equal(calls[0].url.pathname, '/eapi/w/nuser/account/get');
+  assert.match(calls[0].cookie, /MUSIC_U=mock-approved/);
+  assert.doesNotMatch(calls[0].cookie, /analytics/);
+  assert.deepEqual(storage.get('cookies'), { MUSIC_U: 'mock-approved', __csrf: 'mock-csrf' });
+});
+
+test('failed web sign-in keeps the previously verified account', async (t) => {
+  const { storage } = mockHost(t, reply({ code: 200, profile: null }));
+  storage.set('cookies', { MUSIC_U: 'mock-previous' });
+  globalThis.host.setting = () => 'web';
+  globalThis.host.webSignIn = async () => ({ cookie: 'MUSIC_U=mock-rejected' });
+  const { signIn } = await import('../index.js');
+  await assert.rejects(signIn(), { code: 'signIn' });
+  assert.deepEqual(storage.get('cookies'), { MUSIC_U: 'mock-previous' });
+});
+
+test('closing or lacking the web window gives the QR fallback instructions', async (t) => {
+  const { storage } = mockHost(t);
+  globalThis.host.setting = () => 'web';
+  globalThis.host.webSignIn = async () => { throw new Error('mock host error'); };
+  const { signIn } = await import('../index.js');
+  await assert.rejects(signIn(), /切回扫码登录/);
+  assert.equal(storage.get('cookies'), null);
+});
+
+test('web result cannot restore a session after sign-out', async (t) => {
+  const pending = deferredResponse();
+  const { storage } = mockHost(t);
+  globalThis.host.setting = () => 'web';
+  globalThis.host.webSignIn = () => pending.promise;
+  const { signIn, signOut } = await import('../index.js');
+  const signingIn = signIn();
+  await signOut();
+  pending.resolve({ cookie: 'MUSIC_U=mock-late' });
+  await assert.rejects(signingIn, /登录已取消/);
+  assert.equal(storage.get('cookies'), null);
+});
+
+test('podcast discovery is a selected guest tab with its own listing', async (t) => {
+  mockHost(t, reply({ code: 200, djRadios: [{ id: 14, name: 'Fixture show' }] }),
+    reply({ code: 200, categories: [{ id: 9, name: 'Fixture category' }] }),
+  );
+  const { browse } = await import('../index.js');
+  const result = await browse({ page: 'podcasts' });
+  assert.deepEqual(result.tabs.find(tab => tab.page === 'podcasts'), { title: '播客', page: 'podcasts', selected: true });
+  assert.equal(result.sections[0].playlists[0].id, 'podcast-radio:14');
+  assert.equal(result.filters[0][1].page, 'podcasts:9');
+});
+
+test('podcast episodes do not reach music-only account mutations', async (t) => {
+  const { storage } = mockHost(t);
+  storage.set('cookies', { MUSIC_U: 'mock-podcast' });
+  const { lyrics, played, like, addToPlaylist, savePlaylist, trackMenu } = await import('../index.js');
+  const id = 'podcast-program:42';
+  const menu = trackMenu({ track: { id } });
+  assert.ok(menu.hide.includes('like'));
+  assert.ok(menu.hide.includes('addToPlaylist'));
+  assert.deepEqual(await lyrics({ id }), { lrc: '' });
+  await played({ id });
+  await assert.rejects(like({ id, on: true }), { code: 'unsupported' });
+  await assert.rejects(addToPlaylist({ id: '7', trackIds: [id] }), { code: 'unsupported' });
+  await assert.rejects(savePlaylist({ id: 'podcast-radio:14', on: true }), { code: 'unsupported' });
+});

@@ -6,13 +6,14 @@
 // 宿主调用的操作名：不导出的功能界面上不会出现。每个函数收到一个参数对象，可以 async，
 // 返回值需能 JSON 序列化。
 //
-// 登录弹窗由 YesPlayMusic 显示二维码，在网易云音乐 App 中确认。
+// 默认在网易云音乐 App 扫码。也可在插件设置中选择宿主的网易云网页登录。
 
-import { api, fail, hasSession, resetSession, saveSession, session, sessionRevision, verify } from "./client.js";
+import { api, fail, hasSession, resetSession, saveSession, session, sessionRevision, verify, webSession } from "./client.js";
 import * as model from "./models.js";
 import { t } from "./i18n.js";
 import { createHeartbeat, HEARTBEAT } from "./heartbeat.js";
 import { lyricsWithCloudFallback } from "./cloud-lyrics.js";
+import { createPodcasts, PODCASTS_PAGE, isPodcastPage, isPodcastPlaylist, isPodcastTrack } from "./podcasts.js";
 
 const PAGE = 50;
 const LIKED_PAGE = 500;
@@ -116,9 +117,9 @@ async function songDetails(ids, deadline = Date.now() + 25_000) {
 // ── 账号 ──
 
 export async function account() {
-  if (host.cache?.invalidate && host.storage.get("wordLyricsCache") !== 2) {
+  if (host.cache?.invalidate && host.storage.get("wordLyricsCache") !== 3) {
     host.cache.invalidate(["lyrics", "browse", "playlist/sys-cloud"]);
-    host.storage.set("wordLyricsCache", 2);
+    host.storage.set("wordLyricsCache", 3);
   }
   const run = signInRun;
   const token = session().MUSIC_U || "";
@@ -167,6 +168,34 @@ export async function signIn() {
   const assertCurrent = () => {
     if (run !== signInRun) throw new Error(t("登录已取消"));
   };
+  async function finish(cookies) {
+    assertCurrent();
+    if (!cookies.MUSIC_U) fail("signIn", "网易云未返回登录状态，请重试");
+    const verified = await verify(cookies);
+    assertCurrent();
+    saveSession(verified);
+    resetAccountState();
+    host.cache?.invalidate?.();
+    me = verified.account;
+    meToken = verified.cookies.MUSIC_U;
+    return me;
+  }
+
+  if (host.setting("loginMethod") === "web") {
+    let response;
+    try {
+      response = await host.webSignIn({
+        url: "https://music.163.com/",
+        cookiesOf: "https://music.163.com/",
+        until: ["MUSIC_U"],
+      });
+    } catch {
+      assertCurrent();
+      fail("signIn", "网页登录未完成或当前播放器不支持，可在插件设置切回扫码登录");
+    }
+    return finish(webSession(response?.cookie));
+  }
+
   const deadline = Date.now() + 9.5 * 60 * 1000; // 宿主最多等 10 分钟
   while (Date.now() < deadline) {
     const k = await api("/api/login/qrcode/unikey", { type: 3 }, { cookies: {}, persist: false });
@@ -186,17 +215,7 @@ export async function signIn() {
       const code = Number(result.code);
       if (code === 800) break; // 二维码过期，换一个
       if (code === 802) host.signInPrompt({ qr, text: t("已扫码，请在手机上确认") });
-      if (code === 803) {
-        if (!cookies.MUSIC_U) fail("signIn", "未能建立网易云登录状态，请重新扫码");
-        const verified = await verify(cookies);
-        assertCurrent();
-        saveSession(verified);
-        resetAccountState();
-        host.cache?.invalidate?.();
-        me = verified.account;
-        meToken = verified.cookies.MUSIC_U;
-        return me;
-      }
+      if (code === 803) return finish(cookies);
       if (code === 8821) fail("signIn", "网易云要求安全验证，请先在网易云官方客户端完成验证后再试");
       if (code !== 801 && code !== 802) throw new Error(result.message || `QR: ${code}`);
     }
@@ -379,10 +398,11 @@ const TAB_DEFS = {
   charts: { title: () => t("排行榜"), page: () => "charts", needsSignIn: false },
   new: { title: () => t("新碟上架"), page: () => "new", needsSignIn: false },
   cloud: { title: () => t("我的云盘"), page: () => "cloud", needsSignIn: true },
+  podcasts: { title: () => t("播客"), page: () => PODCASTS_PAGE, needsSignIn: false },
 };
 
 const TAB_PRESETS = {
-  "": ["pl", "listens", "charts", "new", "cloud"],
+  "": ["pl", "listens", "charts", "new", "cloud", "podcasts"],
   compact: ["pl", "charts"],
   mine: ["pl", "listens", "cloud"],
 };
@@ -416,6 +436,7 @@ function bars(page, count = 0) {
     if (key === "pl") return onPl;
     if (key === "listens") return onListens;
     if (key === "cloud") return String(page).startsWith("cloud");
+    if (key === "podcasts") return isPodcastPage(page);
     return String(page) === pageOf;
   };
 
@@ -503,6 +524,7 @@ function dayLabel(g) {
 
 export async function browse({ page } = {}) {
   const p = String(page || "");
+  if (isPodcastPage(p)) return { ...bars(p), ...await podcasts.browse({ page: p }) };
 
   // 听歌记录：按天分组的播放历史；另一个视图是本周播放次数排行。
   if (p === LISTENS || p === `${LISTENS}:week`) {
@@ -674,12 +696,18 @@ async function likedEntries(force = false) {
 }
 
 export async function isLiked({ ids }) {
-  if (!loggedIn()) return {};
+  const songs = (ids || []).filter((id) => !isPodcastTrack(id));
+  if (!loggedIn() || !songs.length) return {};
   const set = new Set(await likedList());
-  return Object.fromEntries((ids || []).map((id) => [id, set.has(String(id))]));
+  return Object.fromEntries(songs.map((id) => [id, set.has(String(id))]));
+}
+
+function requireMusic(id) {
+  if (isPodcastTrack(id) || isPodcastPlaylist(id)) fail("unsupported", "播客暂不支持此操作");
 }
 
 export async function like({ id, on }) {
+  requireMusic(id);
   await myId();
   await api("/api/radio/like", { alg: "itembased", trackId: requestId(id), like: !!on, time: "3" });
   clearLibraryCache("library/tracks", "library/playlists", "playlist");
@@ -819,7 +847,7 @@ async function systemPlaylists() {
 
 // 一首歌播放了：上报听歌记录。
 export async function played({ id }) {
-  if (!loggedIn()) return;
+  if (!loggedIn() || isPodcastTrack(id)) return;
   await api("/api/feedback/weblog", {
     logs: JSON.stringify([
       {
@@ -939,6 +967,7 @@ async function playlistDetail(id) {
 }
 
 export async function playlist({ id }) {
+  if (isPodcastPlaylist(id)) return podcasts.playlist({ id });
   // 右键「歌曲信息」打开的伪歌单：一个页面装一首歌 + 多行简介。
   if (String(id).startsWith(INFO_PREFIX)) {
     const d = await songDetail(String(id).slice(INFO_PREFIX.length));
@@ -994,6 +1023,7 @@ export async function playlist({ id }) {
 }
 
 export async function savePlaylist({ id, on }) {
+  requireMusic(id);
   await myId();
   await api(`/api/playlist/${on ? "subscribe" : "unsubscribe"}`, { id });
   clearLibraryCache("library/playlists", `playlist/${id}`);
@@ -1008,18 +1038,22 @@ export async function createPlaylist({ name }) {
 }
 
 export async function renamePlaylist({ id, name }) {
+  requireMusic(id);
   await myId();
   await api("/api/playlist/update/name", { id, name });
   clearLibraryCache("library/playlists", `playlist/${id}`);
 }
 
 export async function deletePlaylist({ id }) {
+  requireMusic(id);
   await myId();
   await api("/api/playlist/remove", { ids: `[${id}]` });
   clearLibraryCache("library/playlists", `playlist/${id}`);
 }
 
 async function manipulate(op, id, trackIds) {
+  requireMusic(id);
+  for (const trackId of trackIds || []) requireMusic(trackId);
   await myId();
   await api("/api/playlist/manipulate/tracks", { op, pid: id, trackIds: JSON.stringify((trackIds || []).map(String)), imme: "true" });
   clearLibraryCache("library/playlists", `playlist/${id}`);
@@ -1034,6 +1068,7 @@ export async function removeFromPlaylist({ id, trackIds }) {
 }
 
 export async function movePlaylistTrack({ id, from, to }) {
+  requireMusic(id);
   const uid = await myId();
   const key = String(id);
   const stamp = libraryStamp();
@@ -1066,6 +1101,7 @@ const LEVELS = { hires: "hires", lossless: "lossless", high: "exhigh", standard:
 const LEVEL_ORDER = ["hires", "lossless", "high", "standard"];
 
 export async function stream({ id, quality = "high" }) {
+  if (isPodcastTrack(id)) return podcasts.stream({ id, quality });
   const setting = typeof host.setting === "function" ? host.setting("quality") : "";
   const selected = LEVEL_ORDER.includes(setting) ? setting : LEVEL_ORDER.includes(quality) ? quality : "high";
   const songId = Number(id);
@@ -1090,6 +1126,7 @@ export async function stream({ id, quality = "high" }) {
 }
 
 export async function lyrics({ id }) {
+  if (isPodcastTrack(id)) return { lrc: "" };
   const revision = sessionRevision();
   const result = await api("/api/song/lyric/v1", { id, cp: false, tv: 0, lv: 0, rv: 0, kv: 0, yv: 0, ytv: 0, yrv: 0 });
   return lyricsWithCloudFallback(result, {
@@ -1102,14 +1139,16 @@ export async function lyrics({ id }) {
 }
 
 export async function similar({ id }) {
+  if (isPodcastTrack(id)) return [];
   const r = await api("/api/v1/discovery/simiSong", { songid: id, limit: 50, offset: 0 });
   return (r.songs || []).map((s) => trackOf(s)).filter(Boolean);
 }
 
 const heartbeat = createHeartbeat({ api, myId, rawPlaylists, recentInfo, likedList, songDetails, trackOf, fail });
+const podcasts = createPodcasts({ api, trackOf, playlistOf: model.playlist, t, openURL: (url) => host.openURL(url), sessionRevision });
 
 export async function station({ id, seed }) {
-  if (id === HEARTBEAT) return heartbeat({ seed: seed ?? "" });
+  if (id === HEARTBEAT) return heartbeat({ seed: isPodcastTrack(seed) ? "" : seed ?? "" });
   if (id !== "fm") return { tracks: [] };
   await myId();
   const r = await api("/api/v1/radio/get");
@@ -1117,6 +1156,7 @@ export async function station({ id, seed }) {
 }
 
 export async function dislike({ id, station }) {
+  requireMusic(id);
   if (station === HEARTBEAT) fail("unsupported", "心动模式不支持同步不喜欢的歌曲");
   await myId();
   await api("/api/radio/trash/add", { songId: id, alg: "RT", time: 25 });
@@ -1140,6 +1180,7 @@ function commentOf(c) {
 }
 
 export async function comments({ id, sort = "hot", offset = 0 }) {
+  if (isPodcastTrack(id)) return { comments: [], total: 0, more: false };
   const limit = 30;
   if (sort === "hot") {
     const r = await api(`/api/v1/resource/hotcomments/R_SO_4_${id}`, { rid: id, limit, offset, beforeTime: 0 });
@@ -1150,6 +1191,7 @@ export async function comments({ id, sort = "hot", offset = 0 }) {
 }
 
 export async function postComment({ id, text, replyTo }) {
+  requireMusic(id);
   await myId();
   const threadId = `R_SO_4_${id}`;
   const r = replyTo
@@ -1159,6 +1201,7 @@ export async function postComment({ id, text, replyTo }) {
 }
 
 export async function likeComment({ id, commentId, on }) {
+  requireMusic(id);
   await myId();
   await api(`/api/v1/comment/${on ? "like" : "unlike"}`, { threadId: `R_SO_4_${id}`, commentId });
 }
@@ -1235,7 +1278,8 @@ async function songDetail(id) {
   return { song: s, lines, track: trackOf(s) };
 }
 
-export function trackMenu({ track } = {}) {
+export function trackMenu({ track, playlist } = {}) {
+  if (isPodcastTrack(track?.id)) return podcasts.trackMenu({ track, playlist });
   const items = [
     { id: INFO_ACTION, title: t("歌曲信息"), icon: "info" },
     { id: "open-netease", title: t("在网易云音乐网页打开") },
@@ -1249,7 +1293,8 @@ export function trackMenu({ track } = {}) {
   return items;
 }
 
-export async function menuAction({ id: action, track }) {
+export async function menuAction({ id: action, track, playlist }) {
+  if (isPodcastTrack(track?.id)) return podcasts.menuAction({ id: action, track, playlist });
   if (action === HEARTBEAT) {
     if (!loggedIn()) needSignIn();
     return { station: { id: HEARTBEAT, seed: String(track.id) }, name: t("心动模式") };

@@ -1,7 +1,7 @@
 {
   "id": "ericstone.neteasecloudmusic",
   "name": "网易云音乐",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "author": "EricStoneChina",
   "repository": "https://github.com/EricStoneChina/ypm-plugin-neteasecloudmusic",
   "description": "网易云音乐音乐源：扫码登录，浏览歌单、每日推荐、私人 FM 与排行榜，播放你的红心歌曲和收藏专辑。非官方插件，仅请求网易云自己的接口，不提供解锁或下载。",
@@ -9,9 +9,19 @@
   "main": "index.js",
   "playback": "stream",
   "permissions": {
-    "network": ["interface.music.163.com"]
+    "network": ["interface.music.163.com", "music.163.com"]
   },
   "settings": [
+    {
+      "key": "loginMethod",
+      "label": "登录方式",
+      "type": "select",
+      "help": "默认使用网易云音乐 App 扫码。选择网页登录后，在播放器打开的网易云官网完成登录。Windows 和 Linux 上建议使用 YesPlayMusic 3.1 或更新版本。",
+      "options": [
+        { "value": "", "label": "扫码登录（默认）" },
+        { "value": "web", "label": "网易云网页登录" }
+      ]
+    },
     {
       "key": "quality",
       "label": "音质",
@@ -31,7 +41,7 @@
       "type": "select",
       "help": "决定发现页顶部显示哪几个栏目。选「自定义」时按下面「自定义栏目」里写的内容排。改完点一次「重新加载」生效。",
       "options": [
-        { "value": "", "label": "默认（五个都显示）" },
+        { "value": "", "label": "默认栏目" },
         { "value": "compact", "label": "精简（歌单广场 / 排行榜）" },
         { "value": "mine", "label": "我的（歌单广场 / 听歌记录 / 我的云盘）" },
         { "value": "custom", "label": "自定义（按下面那栏）" }
@@ -41,7 +51,7 @@
       "key": "tabOrder",
       "label": "自定义栏目（选了「自定义」才用）",
       "type": "text",
-      "help": "用逗号分隔，可以用的键：pl 歌单广场、listens 听歌记录、charts 排行榜、new 新碟上架、cloud 我的云盘。顺序就是显示顺序。想改名写成「键=名字」，例如：pl=歌单, charts=榜单, new=新碟。写错的键会被忽略。"
+      "help": "用逗号分隔，可以用的键：pl 歌单广场、listens 听歌记录、charts 排行榜、new 新碟上架、cloud 我的云盘、podcasts 播客。顺序就是显示顺序。想改名写成「键=名字」，例如：pl=歌单, charts=榜单, new=新碟。写错的键会被忽略。"
     }
   ]
 }
