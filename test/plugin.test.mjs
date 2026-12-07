@@ -312,7 +312,7 @@ test('red heart write refreshes both cached IDs and the ordered liked page', asy
   assert.equal((await isLiked({ ids: ['43'] }))['43'], true);
   assert.deepEqual((await liked()).tracks.map(({ id }) => id), ['43', '42']);
   assert.deepEqual(calls[5].params, { alg: 'itembased', trackId: 43, like: true, time: '3' });
-  assert.equal(invalidations[0], 'lyrics');
+  assert.deepEqual(invalidations[0], ['lyrics', 'browse', 'playlist/sys-cloud']);
   assert.ok(invalidations[1].includes('library/tracks'));
 });
 
@@ -400,15 +400,89 @@ test('adding and removing a song refreshes the affected playlist after the serve
   await removeFromPlaylist({ id: '22', trackIds: ['42'] });
   await assert.rejects(addToPlaylist({ id: '22', trackIds: ['43'] }), /fixture failure/);
   assert.deepEqual(calls.slice(1).map(({ params }) => params.op), ['add', 'del', 'add']);
-  assert.deepEqual(invalidations, ['lyrics', ['library/playlists', 'playlist/22'], ['library/playlists', 'playlist/22']]);
+  assert.deepEqual(invalidations, [['lyrics', 'browse', 'playlist/sys-cloud'], ['library/playlists', 'playlist/22'], ['library/playlists', 'playlist/22']]);
 });
 
-test('upgrading refreshes old line-only lyrics once even without an account', async (t) => {
-  mockHost(t);
+test('upgrading refreshes old lyrics and cloud pages once even without an account', async (t) => {
+  const { storage } = mockHost(t);
+  storage.set('wordLyricsCache', true);
   const invalidations = [];
   globalThis.host.cache = { invalidate: path => invalidations.push(path) };
   const { account } = await import('../index.js');
   assert.equal(await account(), null);
   assert.equal(await account(), null);
-  assert.deepEqual(invalidations, ['lyrics']);
+  assert.deepEqual(invalidations, [['lyrics', 'browse', 'playlist/sys-cloud']]);
+});
+
+test('cloud discovery navigates beyond the old fixed page range', async (t) => {
+  const { calls, storage } = mockHost(t, accountResponse(61), reply({
+    code: 200, count: 10000, hasMore: true, data: [{ songId: '9007199254740993', songName: 'Cloud file' }],
+  }));
+  storage.set('cookies', { MUSIC_U: 'mock-cloud-pages' });
+  const { browse } = await import('../index.js');
+  const page = await browse({ page: 'cloud:6500' });
+  assert.deepEqual(calls[1].params, { offset: 6500, limit: 50 });
+  assert.equal(page.filters[0].find(({ selected }) => selected)?.title, '131');
+  assert.deepEqual(page.filters[0][0], { title: '上一页', page: 'cloud:6450' });
+  assert.deepEqual(page.filters[0].at(-1), { title: '下一页', page: 'cloud:6550' });
+  assert.equal(page.sections[0].tracks[0].id, '9007199254740993');
+});
+
+test('cloud discovery returns to the last page after files were removed', async (t) => {
+  const { calls, storage } = mockHost(t, accountResponse(62),
+    reply({ code: 200, count: 52, data: [] }),
+    reply({ code: 200, count: 52, data: [{ songId: '7' }, { songId: '8' }] }),
+  );
+  storage.set('cookies', { MUSIC_U: 'mock-cloud-last-page' });
+  const { browse } = await import('../index.js');
+  const result = await browse({ page: 'cloud:150' });
+  assert.deepEqual(calls.slice(1).map(({ params }) => params.offset), [150, 50]);
+  assert.equal(result.filters[0].find(({ selected }) => selected)?.title, '2');
+  assert.equal(result.filters[0].some(({ title }) => title === '下一页'), false);
+  assert.equal(result.sections[0].tracks.length, 2);
+});
+
+test('cloud library card describes a partial preview and keeps the service total', async (t) => {
+  const { storage, calls } = mockHost(t, accountResponse(63),
+    reply({ code: 200, count: 210, data: [{ songId: '7' }, { songId: '8' }], hasMore: true }),
+  );
+  storage.set('cookies', { MUSIC_U: 'mock-cloud-preview' });
+  const { playlist } = await import('../index.js');
+  const result = await playlist({ id: 'sys-cloud' });
+  assert.equal(result.trackCount, 210);
+  assert.match(result.description, /预览前 2 首/);
+  assert.equal(result.tracks.length, 2);
+  assert.deepEqual(calls[1].params, { offset: 0, limit: 200 });
+});
+
+test('plugin lyrics retrieves account cloud lyrics after empty public lyrics', async (t) => {
+  const { storage, calls } = mockHost(t, reply({ code: 200, lrc: { lyric: '[00:00]暂无歌词' } }),
+    reply({ code: 200, lrc: '[00:01.00]云盘内嵌歌词' }),
+  );
+  storage.set('cookies', { MUSIC_U: 'mock-cloud-own-lyrics' });
+  storage.set('account', { id: '64' });
+  const { lyrics } = await import('../index.js');
+  assert.deepEqual(await lyrics({ id: '9007199254740993' }), { lrc: '[00:01.00]云盘内嵌歌词' });
+  assert.equal(calls[1].url.pathname, '/eapi/cloud/lyric/get');
+  assert.deepEqual(calls[1].params, { userId: '64', songId: '9007199254740993', lv: -1, kv: -1 });
+});
+
+test('MV menu looks up song metadata only after the user selects it', async (t) => {
+  const { calls } = mockHost(t, reply({ code: 200, songs: [{ id: 42, mv: 156 }] }));
+  const opened = [];
+  globalThis.host.openURL = url => opened.push(url);
+  const { trackMenu, menuAction } = await import('../index.js');
+  const track = { id: '42' };
+  assert.ok(trackMenu({ track }).some(item => item.id === 'open-mv'));
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await menuAction({ id: 'open-mv', track }), {});
+  assert.deepEqual(calls[0].params, { c: '[{"id":42}]' });
+  assert.deepEqual(opened, ['https://music.163.com/#/mv?id=156']);
+});
+
+test('MV menu shows a message without opening a browser when no MV exists', async (t) => {
+  mockHost(t, reply({ code: 200, songs: [{ id: 42, mv: 0 }] }));
+  globalThis.host.openURL = () => assert.fail('No MV URL should be opened');
+  const { menuAction } = await import('../index.js');
+  assert.deepEqual(await menuAction({ id: 'open-mv', track: { id: '42' } }), { toast: '这首歌没有可打开的 MV' });
 });

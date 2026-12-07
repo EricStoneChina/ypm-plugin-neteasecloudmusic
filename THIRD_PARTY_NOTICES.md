@@ -8,7 +8,7 @@
 
 ## 后续功能的协议参考
 
-心动模式参考 [youradoptyd/ypm-plugin-netease v1.4.0](https://github.com/youradoptyd/ypm-plugin-netease/blob/fc4aba8e1eb5139987c8460d2c153f98aa143c71/index.js#L1012-L1081) 中的请求与响应格式。逐字歌词与歌单排序请求参考 [NeteaseCloudMusicApiEnhanced v4.42.0](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/tree/v4.42.0/module) 的接口定义。这些功能由本项目实现。
+心动模式参考 [youradoptyd/ypm-plugin-netease v1.4.0](https://github.com/youradoptyd/ypm-plugin-netease/blob/fc4aba8e1eb5139987c8460d2c153f98aa143c71/index.js#L1012-L1081) 中的请求与响应格式。逐字歌词与歌单排序请求参考 [NeteaseCloudMusicApiEnhanced v4.42.0](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/tree/v4.42.0/module) 的接口定义。云盘内嵌歌词回退参考 [lymzzyh 的云盘歌词变更](https://github.com/lymzzyh/ypm-plugin-netease/pull/8/files) 使用的服务端接口。这些功能由本项目实现。
 
 ## 1. lymzzyh/ypm-plugin-netease
 

@@ -12,7 +12,7 @@ import { api, fail, hasSession, resetSession, saveSession, session, sessionRevis
 import * as model from "./models.js";
 import { t } from "./i18n.js";
 import { createHeartbeat, HEARTBEAT } from "./heartbeat.js";
-import { lyricsOf } from "./lyrics.js";
+import { lyricsWithCloudFallback } from "./cloud-lyrics.js";
 
 const PAGE = 50;
 const LIKED_PAGE = 500;
@@ -116,9 +116,9 @@ async function songDetails(ids, deadline = Date.now() + 25_000) {
 // ── 账号 ──
 
 export async function account() {
-  if (host.cache?.invalidate && !host.storage.get("wordLyricsCache")) {
-    host.cache.invalidate("lyrics");
-    host.storage.set("wordLyricsCache", true);
+  if (host.cache?.invalidate && host.storage.get("wordLyricsCache") !== 2) {
+    host.cache.invalidate(["lyrics", "browse", "playlist/sys-cloud"]);
+    host.storage.set("wordLyricsCache", 2);
   }
   const run = signInRun;
   const token = session().MUSIC_U || "";
@@ -355,7 +355,17 @@ const GROUPS = [
 const QUICK = ["华语", "欧美", "日语", "流行", "摇滚", "民谣", "电子"];
 const PL_ALL = "pl:全部";
 const LISTENS = "listens";
-const CLOUD_PAGE = 200;
+const CLOUD_PAGE = 50;
+const CLOUD_PREVIEW = 200;
+
+function cloudOffset(page) {
+  const offset = Number(String(page).split(":")[1] || 0);
+  return Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
+}
+
+function cloudPageLink(offset) {
+  return offset === 0 ? "cloud" : `cloud:${offset}`;
+}
 
 const catOf = (page) => (!page || page === PL_ALL ? "全部" : page.slice(3));
 
@@ -455,19 +465,22 @@ function bars(page, count = 0) {
     ];
     return { tabs, filters };
   }
-  if (String(page).startsWith("cloud") && count > CLOUD_PAGE) {
+  if (page === "cloud" || page.startsWith("cloud:")) {
+    const current = Math.floor(cloudOffset(page) / CLOUD_PAGE);
     const pages = Math.ceil(count / CLOUD_PAGE);
-    const cur = Math.max(0, Number(String(page).split(":")[1]) || 0);
-    return {
-      tabs,
-      filters: [
-        Array.from({ length: Math.min(pages, 30) }, (_, i) => ({
-          title: String(i + 1),
-          page: i === 0 ? "cloud" : `cloud:${i * CLOUD_PAGE}`,
-          selected: i === Math.floor(cur / CLOUD_PAGE),
-        })),
-      ],
-    };
+    if (pages <= 1) return { tabs };
+    const start = Math.max(0, Math.min(current - 2, pages - 5));
+    const choices = [];
+    if (current > 0) {
+      choices.push({ title: t("上一页"), page: cloudPageLink((current - 1) * CLOUD_PAGE) });
+    }
+    for (let i = start; i < Math.min(pages, start + 5); i++) {
+      choices.push({ title: String(i + 1), page: cloudPageLink(i * CLOUD_PAGE), selected: i === current });
+    }
+    if (current + 1 < pages) {
+      choices.push({ title: t("下一页"), page: cloudPageLink((current + 1) * CLOUD_PAGE) });
+    }
+    return { tabs, filters: [choices] };
   }
   return { tabs };
 }
@@ -534,13 +547,19 @@ export async function browse({ page } = {}) {
     return { ...bars(p), sections: [{ title: t("新碟上架"), style: "grid", albums }] };
   }
 
-  if (p.startsWith("cloud")) {
-    const uid = await myId();
-    const offset = Math.max(0, Number(p.split(":")[1]) || 0);
-    const j = await api("/api/v1/cloud/get", { limit: CLOUD_PAGE, offset });
-    const data = Array.isArray(j.data) ? j.data : [];
-    const count = Number(j.count) || 0;
-    return { ...bars(p, count), sections: [{ title: t("我的云盘"), tracks: data.map(model.cloudTrack) }] };
+  if (p === "cloud" || p.startsWith("cloud:")) {
+    await myId();
+    let offset = Math.floor(cloudOffset(p) / CLOUD_PAGE) * CLOUD_PAGE;
+    let result = await cloudPage(offset);
+    if (result.total !== null && offset > 0 && offset >= result.total) {
+      offset = Math.max(0, Math.ceil(result.total / CLOUD_PAGE) - 1) * CLOUD_PAGE;
+      result = await cloudPage(offset);
+    }
+    const count = Math.max(result.total ?? offset + result.rows, result.more ? offset + CLOUD_PAGE + 1 : 0);
+    return {
+      ...bars(cloudPageLink(offset), count),
+      sections: [{ title: t("我的云盘"), tracks: result.tracks }],
+    };
   }
 
   // 歌单广场（默认页也是它）
@@ -724,9 +743,17 @@ async function dailyInfo(force = false) {
   return result;
 }
 
-async function cloudTracks(limit = CLOUD_PAGE) {
-  const j = await api("/api/v1/cloud/get", { limit, offset: 0 });
-  return (Array.isArray(j.data) ? j.data : []).map(model.cloudTrack);
+async function cloudPage(offset, limit = CLOUD_PAGE) {
+  const result = await api("/api/v1/cloud/get", { limit, offset });
+  const items = Array.isArray(result.data) ? result.data : [];
+  const count = Number(result.count);
+  const total = result.count != null && Number.isSafeInteger(count) && count >= 0 ? count : null;
+  return {
+    total,
+    rows: items.length,
+    more: result.hasMore === true || result.more === true || total > offset + items.length,
+    tracks: items.map(model.cloudTrack).filter((track) => track.id),
+  };
 }
 
 // ── 音乐库里的「系统歌单」 ──
@@ -758,12 +785,11 @@ let cloudCardCache = null; // { at, count, cover }
 async function cloudCard() {
   if (cloudCardCache && Date.now() - cloudCardCache.at < 60_000) return cloudCardCache;
   const revision = sessionRevision();
-  const j = await api("/api/v1/cloud/get", { limit: 1, offset: 0 });
-  const first = j.data?.[0];
+  const page = await cloudPage(0, 1);
   const result = {
     at: Date.now(),
-    count: Number(j.count) || 0,
-    cover: first ? model.cloudTrack(first).album?.imageUrl : undefined,
+    count: page.total ?? page.rows,
+    cover: page.tracks[0]?.album?.imageUrl,
   };
   if (revision === sessionRevision()) cloudCardCache = result;
   return result;
@@ -785,7 +811,7 @@ async function systemPlaylists() {
   if (rec?.total) {
     out.push(sysCard(SYS_RECENT, t("最近播放"), rec.total, rec.tracks[0]?.album?.imageUrl, t("最近的听歌记录")));
   }
-  if (cloud?.count && cloud.cover) {
+  if (cloud?.count) {
     out.push(sysCard(SYS_CLOUD, t("我的云盘"), cloud.count, cloud.cover, t("你上传到网易云的音乐")));
   }
   return out;
@@ -947,10 +973,14 @@ export async function playlist({ id }) {
     return { ...sysCard(id, t("最近播放"), info.tracks.length, cover, t("最近的听歌记录")), tracks: info.tracks };
   }
   if (id === SYS_CLOUD) {
-    const tracks = await cloudTracks();
+    await myId();
+    const { tracks, more, total } = await cloudPage(0, CLOUD_PREVIEW);
     if (!tracks.length) throw new Error(t("这里还没有内容"));
     const cover = tracks.find((x) => x.album?.imageUrl)?.album.imageUrl;
-    return { ...sysCard(id, t("我的云盘"), tracks.length, cover, t("你上传到网易云的音乐")), tracks };
+    const description = more
+      ? t("此处预览前 {count} 首，可在发现页的「我的云盘」翻页查看全部", { count: tracks.length })
+      : t("你上传到网易云的音乐");
+    return { ...sysCard(id, t("我的云盘"), total ?? tracks.length, cover, description), tracks };
   }
 
   const stamp = libraryStamp();
@@ -1060,8 +1090,15 @@ export async function stream({ id, quality = "high" }) {
 }
 
 export async function lyrics({ id }) {
+  const revision = sessionRevision();
   const result = await api("/api/song/lyric/v1", { id, cp: false, tv: 0, lv: 0, rv: 0, kv: 0, yv: 0, ytv: 0, yrv: 0 });
-  return lyricsOf(result);
+  return lyricsWithCloudFallback(result, {
+    songId: id,
+    getAccountId: () => loggedIn() && revision === sessionRevision()
+      ? (host.storage.get("account")?.id ?? (meToken === session().MUSIC_U ? me?.id : null))
+      : null,
+    api: (path, params) => api(path, params, { cookies: session(), persist: false, timeout: 6_000 }),
+  });
 }
 
 export async function similar({ id }) {
@@ -1159,9 +1196,18 @@ function dateText(ms) {
   return Number.isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
 }
 
+async function rawSong(id) {
+  const result = await api("/api/v3/song/detail", { c: JSON.stringify([{ id: requestId(id) }]) }, { timeout: 8_000 });
+  return result.songs?.find((song) => String(song?.id) === String(id));
+}
+
+function mvUrl(song) {
+  const mv = String(song?.mv || song?.mvid || "");
+  return /^[1-9]\d*$/.test(mv) ? `https://music.163.com/#/mv?id=${mv}` : "";
+}
+
 async function songDetail(id) {
-  const r = await api("/api/v3/song/detail", { c: JSON.stringify([{ id: Number(id) }]) });
-  const s = (r.songs || [])[0];
+  const s = await rawSong(id);
   if (!s) throw new Error(t("找不到这首歌的信息"));
 
   // 唱片公司只有专辑接口里有，取不到就不写这一行。
@@ -1172,6 +1218,7 @@ async function songDetail(id) {
   const version = versionOf(s);
   const release = dateText(s.publishTime);
   const alias = [...(s.alia || []), ...(s.tns || [])].filter(Boolean);
+  const videoUrl = mvUrl(s);
   const mm = s.dt ? `${Math.floor(s.dt / 60000)}:${String(Math.floor((s.dt % 60000) / 1000)).padStart(2, "0")}` : "";
 
   const lines = [
@@ -1181,7 +1228,7 @@ async function songDetail(id) {
     company ? `${t("唱片公司")}：${company}` : "",
     mm ? `${t("时长")}：${mm}` : "",
     alias.length ? `${t("别名")}：${alias.join(" / ")}` : "",
-    s.mv ? `MV：https://music.163.com/mv?id=${s.mv}` : "",
+    videoUrl ? `MV ${videoUrl}` : "",
     `https://music.163.com/song?id=${s.id}`,
   ].filter(Boolean);
 
@@ -1193,6 +1240,9 @@ export function trackMenu({ track } = {}) {
     { id: INFO_ACTION, title: t("歌曲信息"), icon: "info" },
     { id: "open-netease", title: t("在网易云音乐网页打开") },
   ];
+  if (/^[1-9]\d*$/.test(String(track?.id ?? ""))) {
+    items.push({ id: "open-mv", title: t("在网易云网页打开 MV") });
+  }
   if (loggedIn() && track?.id && !track.unavailable) {
     items.unshift({ id: HEARTBEAT, title: t("从这里开始心动模式") });
   }
@@ -1203,6 +1253,13 @@ export async function menuAction({ id: action, track }) {
   if (action === HEARTBEAT) {
     if (!loggedIn()) needSignIn();
     return { station: { id: HEARTBEAT, seed: String(track.id) }, name: t("心动模式") };
+  }
+  if (action === "open-mv") {
+    const id = String(track?.id ?? "");
+    const url = /^[1-9]\d*$/.test(id) ? mvUrl(await rawSong(id)) : "";
+    if (!url) return { toast: t("这首歌没有可打开的 MV") };
+    host.openURL(url);
+    return {};
   }
   // 弹一行提示或只进剪贴板都不够用，改成打开一个真正的页面：
   // 歌单详情页会把 description 渲染成可展开的简介文本，正好拿来放歌曲信息。
