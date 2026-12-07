@@ -62,7 +62,7 @@ export function album(x = {}) {
   };
 }
 
-export function track(x = {}, privilege = {}) {
+export function track(x = {}, privilege) {
   if (!x || !x.id) return null;
   const p = privilege || x.privilege || {};
   const id = String(x.id);

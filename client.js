@@ -47,7 +47,7 @@ export function resetSession() {
   for (const key of ["cookies", "account", "likedIds", "likedAt", "savedAlbumIds"]) host.storage.remove(key);
 }
 
-function epoch() {
+export function sessionRevision() {
   return host.storage.get("sessionEpoch") || 0;
 }
 
@@ -102,8 +102,14 @@ function requestHeader(jar) {
 //   withCookies — true 时返回 { result, cookies }
 export async function api(path, data = {}, options = {}) {
   if (!/^\/api\/[A-Za-z0-9/_-]+$/.test(path)) fail("failed", "无效的接口路径");
-  const requestEpoch = epoch();
+  const requestEpoch = sessionRevision();
   const jar = options.cookies ?? session();
+  function expired() {
+    if (options.cookies === undefined && jar.MUSIC_U && sessionRevision() === requestEpoch) {
+      resetSession();
+    }
+    fail("signIn", "网易云登录已失效，请重新登录");
+  }
   const header = requestHeader(jar);
   const body = new URLSearchParams({ params: eapiParams(path, { ...data, header, e_r: false }) });
 
@@ -125,7 +131,7 @@ export async function api(path, data = {}, options = {}) {
   }
 
   if (!response.ok) {
-    if (response.status === 401) fail("signIn", "网易云登录已失效，请重新登录");
+    if (response.status === 401) expired();
     fail("failed", t("网易云服务暂时不可用（HTTP {status}），请稍后重试", { status: response.status }), response.status === 429 || response.status >= 500);
   }
 
@@ -144,7 +150,7 @@ export async function api(path, data = {}, options = {}) {
 
   const code = Number(result.code ?? 200);
   if (!options.raw && code !== 200) {
-    if ([301, 302, 401].includes(code)) fail("signIn", "网易云登录已失效，请重新登录");
+    if ([301, 302, 401].includes(code)) expired();
     if (code === -462 || code === 405) fail("failed", "网易云要求安全验证，请先在网易云官方客户端完成验证后再试");
     fail("failed", t("网易云请求失败（{code}）：{message}", {
       code,
@@ -155,7 +161,7 @@ export async function api(path, data = {}, options = {}) {
   // 退出登录后，旧的在途请求不能把已清除的会话写回来。
   // 只在这条响应真的换了 Cookie 时才写：音乐库一次刷新会打好几个请求，
   // 每个都写一遍 storage.json 是白白的磁盘开销。
-  if (options.persist !== false && epoch() === requestEpoch) {
+  if (options.persist !== false && sessionRevision() === requestEpoch) {
     const lines = response.headers.getSetCookie();
     if (lines.length) {
       const current = session();

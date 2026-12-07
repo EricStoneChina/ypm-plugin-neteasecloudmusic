@@ -8,19 +8,34 @@
 //
 // 登录弹窗由 YesPlayMusic 显示二维码，在网易云音乐 App 中确认。
 
-import { api, fail, hasSession, resetSession, saveSession, session, verify } from "./client.js";
+import { api, fail, hasSession, resetSession, saveSession, session, sessionRevision, verify } from "./client.js";
 import * as model from "./models.js";
 import { t } from "./i18n.js";
+import { createHeartbeat, HEARTBEAT } from "./heartbeat.js";
+import { lyricsOf } from "./lyrics.js";
 
 const PAGE = 50;
 const LIKED_PAGE = 500;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const offsetOf = (value) => Math.max(0, Math.floor(Number(value) || 0));
 
-const needSignIn = () => fail("signIn", "请先登录网易云音乐");
+function requestId(id) {
+  const value = Number(id);
+  return Number.isSafeInteger(value) ? value : String(id);
+}
 
-// 只读接口偶尔超时（网易云返回 -601），再试一次。
-const twice = (fn) => fn().catch(() => fn());
+function addedAt(value) {
+  return typeof value === "number" && value > 0 ? new Date(value).toISOString() : undefined;
+}
+
+function entryTrack(id, added, byId) {
+  const track = byId.get(id);
+  return track
+    ? { ...track, added: added || track.added }
+    : { id, name: t("歌曲已不可用"), unavailable: true, added };
+}
+
+const needSignIn = () => fail("signIn", "请先登录网易云音乐");
 
 // ── 账号状态（内存缓存） ──
 
@@ -28,10 +43,27 @@ let me = null; // { id, name, imageUrl }
 let meToken = ""; // me 属于哪份登录状态（MUSIC_U）
 let likedIds = null; // { uid, at, ids: string[] }
 let savedAlbumIds = null; // { uid, ids: Set, complete: boolean }
+let libraryRevision = 0;
+
+function libraryStamp() {
+  return `${sessionRevision()}:${libraryRevision}`;
+}
+
+function clearLibraryCache(...paths) {
+  libraryRevision++;
+  likedIds = null;
+  favCache = null;
+  likedPages.clear();
+  listsCache = null;
+  if (paths.length) host.cache?.invalidate?.(paths);
+}
 
 function resetAccountState() {
-  likedIds = null;
+  clearLibraryCache();
   savedAlbumIds = null;
+  recentCache = null;
+  dailyCache = null;
+  cloudCardCache = null;
 }
 
 const loggedIn = hasSession;
@@ -54,20 +86,26 @@ function tracksOf(songs, privileges) {
   return (songs || []).map((s) => trackOf(s, pm.get(String(s.id)))).filter(Boolean);
 }
 
-// 按 id 批量取歌曲详情，返回顺序与 ids 一致；查不到的（已删除）不在结果里。
-async function songDetails(ids) {
+// 按 id 批量取歌曲详情，返回顺序与 ids 一致。调用方决定是否补上缺失的曲目。
+async function songDetails(ids, deadline = Date.now() + 25_000) {
+  const unique = [...new Set(ids.map(String))];
   const chunks = [];
-  for (let i = 0; i < ids.length; i += 500) chunks.push(ids.slice(i, i + 500));
+  for (let i = 0; i < unique.length; i += 500) chunks.push(unique.slice(i, i + 500));
   const byId = new Map();
   let next = 0;
   async function worker() {
     while (next < chunks.length) {
       const chunk = chunks[next++];
-      // 9 秒 + 一次重试 = 最坏 18 秒。默认的 20 秒 × 2 次会超过宿主 30 秒的调用上限，
-      // 弱网下表现为「点了没反应，过很久才报错」。宁可早点失败让用户重试。
-      const r = await twice(() =>
-        api("/api/v3/song/detail", { c: JSON.stringify(chunk.map((id) => ({ id: Number(id) }))) }, { timeout: 9000 })
-      );
+      const load = () => {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) fail("failed", "歌单曲目读取超时，请重试");
+        return api("/api/v3/song/detail", { c: JSON.stringify(chunk.map((id) => ({ id: requestId(id) }))) },
+          { timeout: Math.min(9_000, remaining) });
+      };
+      const r = await load().catch((error) => {
+        if (!error.retryable || Date.now() >= deadline) throw error;
+        return load();
+      });
       for (const tr of tracksOf(r.songs, r.privileges)) byId.set(tr.id, tr);
     }
   }
@@ -78,6 +116,10 @@ async function songDetails(ids) {
 // ── 账号 ──
 
 export async function account() {
+  if (host.cache?.invalidate && !host.storage.get("wordLyricsCache")) {
+    host.cache.invalidate("lyrics");
+    host.storage.set("wordLyricsCache", true);
+  }
   const run = signInRun;
   const token = session().MUSIC_U || "";
   if (!token) {
@@ -85,11 +127,19 @@ export async function account() {
     meToken = "";
     return null;
   }
-  const r = await api("/api/nuser/account/get");
-  if (run !== signInRun || !hasSession()) return null;
-  if (!r.profile?.userId) {
+  const revision = sessionRevision();
+  let r;
+  try {
+    r = await api("/api/nuser/account/get");
+  } catch (error) {
+    if (error.code !== "signIn") throw error;
+  }
+  if (run !== signInRun) return null;
+  if (!r?.profile?.userId || !hasSession()) {
+    if (sessionRevision() === revision) resetSession();
     me = null;
     meToken = "";
+    resetAccountState();
     return null;
   }
   const next = { id: String(r.profile.userId), name: r.profile.nickname || "", imageUrl: r.profile.avatarUrl || "" };
@@ -142,8 +192,7 @@ export async function signIn() {
         assertCurrent();
         saveSession(verified);
         resetAccountState();
-        dropListsCache();
-        dropLikedPages();
+        host.cache?.invalidate?.();
         me = verified.account;
         meToken = verified.cookies.MUSIC_U;
         return me;
@@ -161,8 +210,7 @@ export async function signOut() {
   me = null;
   meToken = "";
   resetAccountState();
-  dropListsCache();
-  dropLikedPages();
+  host.cache?.invalidate?.();
 }
 
 export async function profile() {
@@ -268,6 +316,7 @@ export async function home() {
       });
     }
     modes.push({ title: t("私人 FM"), subtitle: t("根据你的口味一直放下去"), station: "fm" });
+    modes.push({ title: t("心动模式"), subtitle: t("用喜欢的歌曲发现更多相似音乐"), station: HEARTBEAT });
   }
   if (modes.length) sections.push({ style: "modes", modes });
 
@@ -536,16 +585,16 @@ export async function hotSearches() {
 async function likedList(force = false) {
   const uid = await myId();
   if (!force && likedIds && likedIds.uid === uid && Date.now() - likedIds.at < 60_000) return likedIds.ids;
+  const stamp = libraryStamp();
   const r = await api("/api/song/like/get", { uid });
-  likedIds = { uid, at: Date.now(), ids: (r.ids || []).map(String) };
-  return likedIds.ids;
+  const ids = (r.ids || []).map(String);
+  if (stamp === libraryStamp()) likedIds = { uid, at: Date.now(), ids };
+  return ids;
 }
 
 // 已经取过的红心歌页：宿主切标签会重取，45 秒内直接给上次的结果，
 // 免得每次切页都重新拉 531 首歌的详情。喜欢/取消喜欢时作废。
 const likedPages = new Map(); // key = uid:offset
-
-const dropLikedPages = () => likedPages.clear();
 
 export async function liked({ offset = 0 } = {}) {
   const start = offsetOf(offset);
@@ -554,16 +603,19 @@ export async function liked({ offset = 0 } = {}) {
   const hit = likedPages.get(key);
   if (hit && Date.now() - hit.at < 45_000) return { tracks: hit.tracks, more: hit.more };
 
+  const stamp = libraryStamp();
   const entries = await likedEntries();
   const page = entries.slice(start, start + LIKED_PAGE);
-  const tracks = await songDetails(page.map((e) => e.id));
-  const at = new Map(page.map((e) => [e.id, e.at]));
+  const ids = page.map((e) => e.id);
+  const tracks = new Map((await songDetails(ids)).map((track) => [track.id, track]));
   const out = {
-    tracks: tracks.map((tr) => ({ ...tr, added: at.get(tr.id) || tr.added })),
+    tracks: page.map(({ id, at }) => entryTrack(id, at, tracks)),
     more: start + page.length < entries.length,
   };
-  if (likedPages.size > 8) likedPages.clear();
-  likedPages.set(key, { at: Date.now(), ...out });
+  if (stamp === libraryStamp()) {
+    if (likedPages.size >= 8) likedPages.clear();
+    likedPages.set(key, { at: Date.now(), ...out });
+  }
   return out;
 }
 
@@ -578,6 +630,7 @@ let favCache = null; // { uid, at, entries: [{ id, at: ISO }] }
 async function likedEntries(force = false) {
   const uid = await myId();
   if (!force && favCache && favCache.uid === uid && Date.now() - favCache.at < 60_000) return favCache.entries;
+  const stamp = libraryStamp();
   const lists = await rawPlaylists(uid);
   const fav = (lists || []).find((x) => x && x.specialType === 5 && x.id);
   if (fav) {
@@ -590,14 +643,14 @@ async function likedEntries(force = false) {
         id: String(e.id),
         at: typeof e.at === "number" && e.at > 0 ? new Date(e.at).toISOString() : undefined,
       }));
-      favCache = { uid, at: Date.now(), entries };
+      if (stamp === libraryStamp()) favCache = { uid, at: Date.now(), entries };
       return entries;
     }
   }
   // 拿不到歌单（接口变动 / 只是普通红心）时退回旧的 id 列表，至少歌是全的。
   const ids = await likedList(force);
   const entries = ids.map((id) => ({ id, at: undefined }));
-  favCache = { uid, at: Date.now(), entries };
+  if (stamp === libraryStamp()) favCache = { uid, at: Date.now(), entries };
   return entries;
 }
 
@@ -608,14 +661,9 @@ export async function isLiked({ ids }) {
 }
 
 export async function like({ id, on }) {
-  const uid = await myId();
-  await api("/api/radio/like", { alg: "itembased", trackId: Number(id), like: !!on, time: "3" });
-  dropLikedPages(); // 红心歌的页缓存跟着作废，下次打开就是最新顺序
-  if (likedIds && likedIds.uid === uid) {
-    const s = new Set(likedIds.ids);
-    on ? s.add(String(id)) : s.delete(String(id));
-    likedIds.ids = [...s];
-  }
+  await myId();
+  await api("/api/radio/like", { alg: "itembased", trackId: requestId(id), like: !!on, time: "3" });
+  clearLibraryCache("library/tracks", "library/playlists", "playlist");
 }
 
 // 必须返回纯数组：宿主 3.0.0 的音乐库页把返回值直接当数组用，返回 { albums, more } 会报类型错误。
@@ -651,14 +699,16 @@ let recentCache = null;
 
 async function recentInfo(force = false) {
   if (!force && recentCache && Date.now() - recentCache.at < 300_000) return recentCache;
+  const revision = sessionRevision();
   const r = await api("/api/play-record/song/list", { limit: 300 });
   const items = [];
   for (const x of r.data?.list || []) {
     const track = trackOf(x.data);
     if (track) items.push({ track, at: Number(x.playTime) || 0 });
   }
-  recentCache = { at: Date.now(), items, tracks: items.map((x) => x.track), total: Number(r.data?.total) || items.length };
-  return recentCache;
+  const result = { at: Date.now(), items, tracks: items.map((x) => x.track), total: Number(r.data?.total) || items.length };
+  if (revision === sessionRevision()) recentCache = result;
+  return result;
 }
 
 // 每日推荐：首页的大海报和音乐库里的固定歌单用同一份数据，取一次缓存 5 分钟。
@@ -666,10 +716,12 @@ let dailyCache = null;
 
 async function dailyInfo(force = false) {
   if (!force && dailyCache && Date.now() - dailyCache.at < 300_000) return dailyCache;
+  const revision = sessionRevision();
   const r = await api("/api/v3/discovery/recommend/songs");
   const songs = r.data?.dailySongs || [];
-  dailyCache = { at: Date.now(), tracks: tracksOf(songs, r.data?.privileges), cover: songs[0]?.al?.picUrl || "" };
-  return dailyCache;
+  const result = { at: Date.now(), tracks: tracksOf(songs, r.data?.privileges), cover: songs[0]?.al?.picUrl || "" };
+  if (revision === sessionRevision()) dailyCache = result;
+  return result;
 }
 
 async function cloudTracks(limit = CLOUD_PAGE) {
@@ -705,14 +757,16 @@ let cloudCardCache = null; // { at, count, cover }
 
 async function cloudCard() {
   if (cloudCardCache && Date.now() - cloudCardCache.at < 60_000) return cloudCardCache;
+  const revision = sessionRevision();
   const j = await api("/api/v1/cloud/get", { limit: 1, offset: 0 });
   const first = j.data?.[0];
-  cloudCardCache = {
+  const result = {
     at: Date.now(),
     count: Number(j.count) || 0,
     cover: first ? model.cloudTrack(first).album?.imageUrl : undefined,
   };
-  return cloudCardCache;
+  if (revision === sessionRevision()) cloudCardCache = result;
+  return result;
 }
 
 // 列表里的卡片只要封面和数量：云盘用 limit=1 拿封面 + count 拿总数，听歌记录和
@@ -811,19 +865,16 @@ let listsCache = null; // { uid, at, list }
 
 async function rawPlaylists(uid) {
   if (listsCache && listsCache.uid === uid && Date.now() - listsCache.at < 60_000) return listsCache.list;
+  const stamp = libraryStamp();
   const all = [];
   for (let i = 0; i < 10; i++) {
     const r = await api("/api/user/playlist", { uid, limit: 1000, offset: all.length, includeVideo: true });
     all.push(...(r.playlist || []));
     if (!r.more || !(r.playlist || []).length) break;
   }
-  listsCache = { uid, at: Date.now(), list: all };
+  if (stamp === libraryStamp()) listsCache = { uid, at: Date.now(), list: all };
   return all;
 }
-
-const dropListsCache = () => {
-  listsCache = null;
-};
 
 export async function playlists() {
   const uid = await myId();
@@ -831,26 +882,34 @@ export async function playlists() {
   return [...sys, ...mine.map((x) => model.playlist(x, uid))];
 }
 
-// 歌单和它的全部歌曲：按歌单里的顺序，带上每首歌加入歌单的时间。
-async function playlistDetail(id) {
-  const r = await api("/api/v6/playlist/detail", { id, n: 100000, s: 8 });
-  const p = r.playlist;
-  if (!p) throw new Error(t("找不到这个歌单"));
-  const entries = p.trackIds || [];
-  const have = new Map(tracksOf(p.tracks, r.privileges).map((x) => [x.id, x]));
-  const missing = entries.map((e) => String(e.id)).filter((x) => !have.has(x));
-  for (const tr of await songDetails(missing)) have.set(tr.id, tr);
-  let tracks;
-  if (entries.length) {
-    tracks = [];
-    for (const e of entries) {
-      const tr = have.get(String(e.id));
-      if (tr) tracks.push({ ...tr, added: typeof e.at === "number" && e.at > 0 ? new Date(e.at).toISOString() : undefined });
-    }
-  } else {
-    tracks = [...have.values()];
+const playlistOrders = new Map();
+
+async function playlistMetadata(id, limit) {
+  const result = await api("/api/v6/playlist/detail", { id, n: limit, s: 8 }, { timeout: 9_000 });
+  const playlist = result.playlist;
+  if (!playlist) fail("failed", "找不到这个歌单");
+  return { playlist, privileges: result.privileges };
+}
+
+function playlistEntries(playlist) {
+  if (Array.isArray(playlist.trackIds) && (playlist.trackIds.length || Number(playlist.trackCount) === 0)) {
+    return playlist.trackIds;
   }
-  return { p, tracks };
+  return playlist.tracks || [];
+}
+
+// 按歌单的顺序还原曲目。详情已下架的歌曲保留原位置，避免排序时下标错位。
+async function playlistDetail(id) {
+  const deadline = Date.now() + 25_000;
+  const { playlist: p, privileges } = await playlistMetadata(id, 500);
+  const entries = playlistEntries(p);
+  if (Number(p.trackCount) > entries.length) fail("failed", "网易云未返回完整歌单，请重试");
+  const tracksById = new Map(tracksOf(p.tracks, privileges).map((track) => [track.id, track]));
+  const ids = entries.map((entry) => String(entry.id));
+  const missing = ids.filter((id) => !tracksById.has(id));
+  for (const track of await songDetails(missing, deadline)) tracksById.set(track.id, track);
+  const tracks = entries.map(({ id, at }) => entryTrack(String(id), addedAt(at), tracksById));
+  return { p, tracks, ids };
 }
 
 export async function playlist({ id }) {
@@ -894,39 +953,46 @@ export async function playlist({ id }) {
     return { ...sysCard(id, t("我的云盘"), tracks.length, cover, t("你上传到网易云的音乐")), tracks };
   }
 
-  const { p, tracks } = await playlistDetail(id);
-  return { ...model.playlist(p, me?.id || ""), trackCount: tracks.length || undefined, tracks };
+  const stamp = libraryStamp();
+  const { p, tracks, ids } = await playlistDetail(id);
+  const item = model.playlist(p, loggedIn() ? me?.id || "" : "");
+  if (item.mine && !item.fixed && stamp === libraryStamp()) {
+    if (playlistOrders.size >= 16) playlistOrders.delete(playlistOrders.keys().next().value);
+    playlistOrders.set(String(id), { stamp, ids });
+  }
+  return { ...item, trackCount: tracks.length, tracks };
 }
 
 export async function savePlaylist({ id, on }) {
   await myId();
   await api(`/api/playlist/${on ? "subscribe" : "unsubscribe"}`, { id });
-  dropListsCache();
+  clearLibraryCache("library/playlists", `playlist/${id}`);
 }
 
 export async function createPlaylist({ name }) {
   await myId();
   const r = await api("/api/playlist/create", { name, privacy: 0, type: "NORMAL" });
-  dropListsCache();
   if (!r.playlist) throw new Error(r.message || t("歌单没建成"));
+  clearLibraryCache("library/playlists");
   return { ...model.playlist(r.playlist, me.id), mine: true, saved: false, fixed: false };
 }
 
 export async function renamePlaylist({ id, name }) {
   await myId();
   await api("/api/playlist/update/name", { id, name });
-  dropListsCache();
+  clearLibraryCache("library/playlists", `playlist/${id}`);
 }
 
 export async function deletePlaylist({ id }) {
   await myId();
   await api("/api/playlist/remove", { ids: `[${id}]` });
-  dropListsCache();
+  clearLibraryCache("library/playlists", `playlist/${id}`);
 }
 
 async function manipulate(op, id, trackIds) {
   await myId();
   await api("/api/playlist/manipulate/tracks", { op, pid: id, trackIds: JSON.stringify((trackIds || []).map(String)), imme: "true" });
+  clearLibraryCache("library/playlists", `playlist/${id}`);
 }
 
 export async function addToPlaylist({ id, trackIds }) {
@@ -935,6 +1001,33 @@ export async function addToPlaylist({ id, trackIds }) {
 
 export async function removeFromPlaylist({ id, trackIds }) {
   await manipulate("del", id, trackIds);
+}
+
+export async function movePlaylistTrack({ id, from, to }) {
+  const uid = await myId();
+  const key = String(id);
+  const stamp = libraryStamp();
+  const expected = playlistOrders.get(key);
+  if (expected?.stamp !== stamp) fail("failed", "请重新打开歌单后再排序");
+  const { playlist } = await playlistMetadata(id, 0);
+  const item = model.playlist(playlist, uid);
+  if (!item.mine || item.fixed) fail("failed", "这个歌单不支持排序");
+  const ids = playlistEntries(playlist).map((entry) => String(entry.id));
+  if (libraryStamp() !== stamp || Number(playlist.trackCount) > ids.length ||
+      ids.length !== expected.ids.length || ids.some((itemId, i) => itemId !== expected.ids[i])) {
+    clearLibraryCache(`playlist/${id}`);
+    fail("failed", "歌单顺序已变化，请重新打开后再排序");
+  }
+  if (![from, to].every((position) => Number.isInteger(position) && position >= 0 && position < ids.length)) {
+    fail("failed", "歌单曲目位置无效");
+  }
+  if (from === to) return;
+  const [moved] = ids.splice(from, 1);
+  ids.splice(to, 0, moved);
+  await api("/api/playlist/manipulate/tracks", { pid: id, trackIds: JSON.stringify(ids), op: "update" });
+  const stillCurrent = stamp === libraryStamp();
+  clearLibraryCache(`playlist/${id}`);
+  if (stillCurrent) playlistOrders.set(key, { stamp: libraryStamp(), ids });
 }
 
 // ── 播放 ──
@@ -967,8 +1060,8 @@ export async function stream({ id, quality = "high" }) {
 }
 
 export async function lyrics({ id }) {
-  const r = await api("/api/song/lyric", { id, tv: -1, lv: -1, kv: -1, rv: -1 });
-  return { lrc: r.lrc?.lyric || "", translation: r.tlyric?.lyric || undefined };
+  const result = await api("/api/song/lyric/v1", { id, cp: false, tv: 0, lv: 0, rv: 0, kv: 0, yv: 0, ytv: 0, yrv: 0 });
+  return lyricsOf(result);
 }
 
 export async function similar({ id }) {
@@ -976,14 +1069,18 @@ export async function similar({ id }) {
   return (r.songs || []).map((s) => trackOf(s)).filter(Boolean);
 }
 
-export async function station({ id }) {
+const heartbeat = createHeartbeat({ api, myId, rawPlaylists, recentInfo, likedList, songDetails, trackOf, fail });
+
+export async function station({ id, seed }) {
+  if (id === HEARTBEAT) return heartbeat({ seed: seed ?? "" });
   if (id !== "fm") return { tracks: [] };
   await myId();
   const r = await api("/api/v1/radio/get");
   return { tracks: (r.data || []).map((s) => trackOf(s)).filter(Boolean), more: true };
 }
 
-export async function dislike({ id }) {
+export async function dislike({ id, station }) {
+  if (station === HEARTBEAT) fail("unsupported", "心动模式不支持同步不喜欢的歌曲");
   await myId();
   await api("/api/radio/trash/add", { songId: id, alg: "RT", time: 25 });
 }
@@ -1091,14 +1188,22 @@ async function songDetail(id) {
   return { song: s, lines, track: trackOf(s) };
 }
 
-export function trackMenu() {
-  return [
+export function trackMenu({ track } = {}) {
+  const items = [
     { id: INFO_ACTION, title: t("歌曲信息"), icon: "info" },
     { id: "open-netease", title: t("在网易云音乐网页打开") },
   ];
+  if (loggedIn() && track?.id && !track.unavailable) {
+    items.unshift({ id: HEARTBEAT, title: t("从这里开始心动模式") });
+  }
+  return items;
 }
 
 export async function menuAction({ id: action, track }) {
+  if (action === HEARTBEAT) {
+    if (!loggedIn()) needSignIn();
+    return { station: { id: HEARTBEAT, seed: String(track.id) }, name: t("心动模式") };
+  }
   // 弹一行提示或只进剪贴板都不够用，改成打开一个真正的页面：
   // 歌单详情页会把 description 渲染成可展开的简介文本，正好拿来放歌曲信息。
   if (action === INFO_ACTION) {

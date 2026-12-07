@@ -1,7 +1,7 @@
 {
   "id": "ericstone.neteasecloudmusic",
   "name": "网易云音乐",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "EricStoneChina",
   "repository": "https://github.com/EricStoneChina/ypm-plugin-neteasecloudmusic",
   "description": "网易云音乐音乐源：扫码登录，浏览歌单、每日推荐、私人 FM 与排行榜，播放你的红心歌曲和收藏专辑。非官方插件，仅请求网易云自己的接口，不提供解锁或下载。",

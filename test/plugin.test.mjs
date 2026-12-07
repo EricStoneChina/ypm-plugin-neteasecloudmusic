@@ -5,7 +5,7 @@ import { test } from 'node:test';
 const pluginRoot = new URL('../', import.meta.url);
 const apiOrigin = 'https://interface.music.163.com';
 const streamPath = '/eapi/song/enhance/player/url/v1';
-const lyricPath = '/eapi/song/lyric';
+const lyricPath = '/eapi/song/lyric/v1';
 const searchPath = '/eapi/cloudsearch/pc';
 
 function reply(result, cookies = []) {
@@ -265,4 +265,150 @@ test('QR sign-in persists the session only after account verification', async (t
   assert.equal(prompts[0].qr, 'https://music.163.com/login?codekey=mock-qr');
   assert.match(calls[2].cookie, /MUSIC_U=mock-approved/);
   assert.deepEqual(storage.get('cookies'), { MUSIC_U: 'mock-approved' });
+});
+
+function playlistResponse(ids, songs = ids.map(id => ({ id })), owner = 0) {
+  return reply({ code: 200, playlist: {
+    id: 22, name: 'Fixture playlist', creator: { userId: owner }, trackCount: ids.length,
+    trackIds: ids.map(id => ({ id })), tracks: songs,
+  } });
+}
+
+function accountResponse(id) {
+  return reply({ code: 200, profile: { userId: id, nickname: 'Fixture' } });
+}
+
+test('large playlist preserves server order and positions of missing songs', async (t) => {
+  const ids = Array.from({ length: 1203 }, (_, i) => 5000 + i);
+  const details = ids.slice(1);
+  const { calls } = mockHost(t, playlistResponse(ids, [{ id: ids[0] }]),
+    ...[details.slice(0, 500), details.slice(500, 1000), details.slice(1000)].map(batch =>
+      reply({ code: 200, songs: batch.filter(id => id !== 5610).reverse().map(id => ({ id, name: `Track ${id}` })) }),
+    ),
+  );
+  const { playlist } = await import('../index.js');
+  const result = await playlist({ id: '22' });
+  assert.equal(result.trackCount, ids.length);
+  assert.deepEqual(result.tracks.map(({ id }) => id), ids.map(String));
+  assert.equal(result.tracks[610].unavailable, true);
+  assert.equal(calls[0].params.n, 500);
+  assert.deepEqual(calls.slice(1).map(call => JSON.parse(call.params.c).length), [500, 500, 202]);
+});
+
+test('red heart write refreshes both cached IDs and the ordered liked page', async (t) => {
+  const lists = reply({ code: 200, playlist: [{ id: 22, specialType: 5 }], more: false });
+  const { calls, storage } = mockHost(t, accountResponse(51), reply({ code: 200, ids: [42] }),
+    lists, playlistResponse([42]), reply({ code: 200, songs: [{ id: 42 }] }),
+    reply({ code: 200 }), reply({ code: 200, ids: [43, 42] }),
+    lists, playlistResponse([43, 42]), reply({ code: 200, songs: [{ id: 42 }, { id: 43 }] }),
+  );
+  const invalidations = [];
+  globalThis.host.cache = { invalidate: paths => invalidations.push(paths) };
+  storage.set('cookies', { MUSIC_U: 'mock-liked' });
+  const { like, isLiked, liked } = await import('../index.js');
+  assert.equal((await isLiked({ ids: ['43'] }))['43'], false);
+  assert.deepEqual((await liked()).tracks.map(({ id }) => id), ['42']);
+  await like({ id: '43', on: true });
+  assert.equal((await isLiked({ ids: ['43'] }))['43'], true);
+  assert.deepEqual((await liked()).tracks.map(({ id }) => id), ['43', '42']);
+  assert.deepEqual(calls[5].params, { alg: 'itembased', trackId: 43, like: true, time: '3' });
+  assert.equal(invalidations[0], 'lyrics');
+  assert.ok(invalidations[1].includes('library/tracks'));
+});
+
+test('playlist reorder sends the full ordered IDs after comparing against the server', async (t) => {
+  const { calls, storage } = mockHost(t, accountResponse(52),
+    playlistResponse([11, 12, 13], undefined, 52), playlistResponse([11, 12, 13], [], 52), reply({ code: 200 }),
+  );
+  storage.set('cookies', { MUSIC_U: 'mock-sort' });
+  const { playlist, movePlaylistTrack } = await import('../index.js');
+  await playlist({ id: '22' });
+  await movePlaylistTrack({ id: '22', from: 0, to: 2 });
+  assert.equal(calls[2].params.n, 0);
+  assert.deepEqual(calls[3].params, { pid: '22', trackIds: '["12","13","11"]', op: 'update' });
+});
+
+test('playlist reorder rejects an order that changed on another device', async (t) => {
+  const { storage } = mockHost(t, accountResponse(53),
+    playlistResponse([11, 12, 13], undefined, 53), playlistResponse([12, 11, 13], [], 53),
+  );
+  storage.set('cookies', { MUSIC_U: 'mock-sort-stale' });
+  const { playlist, movePlaylistTrack } = await import('../index.js');
+  await playlist({ id: '22' });
+  await assert.rejects(movePlaylistTrack({ id: '22', from: 0, to: 2 }), /顺序已变化/);
+});
+
+test('session expiry clears credentials and blocks subsequent library writes', async (t) => {
+  const { storage } = mockHost(t, accountResponse(54), reply({ code: 301 }));
+  storage.set('cookies', { MUSIC_U: 'mock-expiry' });
+  const { like, account } = await import('../index.js');
+  await assert.rejects(like({ id: '43', on: true }), { code: 'signIn' });
+  assert.equal(storage.get('cookies'), null);
+  assert.equal(await account(), null);
+  await assert.rejects(like({ id: '43', on: true }), { code: 'signIn' });
+});
+
+test('an expired response from an old request cannot clear a new session', async (t) => {
+  const delayed = deferredResponse();
+  const { storage } = mockHost(t, delayed.promise);
+  const { api, resetSession } = await import('../client.js');
+  storage.set('cookies', { MUSIC_U: 'mock-stale' });
+  const oldRequest = api('/api/nuser/account/get');
+  resetSession();
+  storage.set('cookies', { MUSIC_U: 'mock-current' });
+  delayed.resolve(reply({ code: 301 }));
+  await assert.rejects(oldRequest, { code: 'signIn' });
+  assert.deepEqual(storage.get('cookies'), { MUSIC_U: 'mock-current' });
+});
+
+test('heart beat is exposed in the song menu for a signed-in playable track', async (t) => {
+  const { storage } = mockHost(t);
+  const { trackMenu, menuAction } = await import('../index.js');
+  const track = { id: '42' };
+  assert.equal(trackMenu({ track }).some(item => item.id === 'heartbeat'), false);
+  storage.set('cookies', { MUSIC_U: 'mock-heart-beat-menu' });
+  assert.equal(trackMenu({ track })[0].id, 'heartbeat');
+  assert.equal(trackMenu({ track: { ...track, unavailable: true } }).some(item => item.id === 'heartbeat'), false);
+  assert.deepEqual(await menuAction({ id: 'heartbeat', track }), {
+    station: { id: 'heartbeat', seed: '42' }, name: '心动模式',
+  });
+});
+
+test('the host station entry routes Heartbeat to its own recommendation API', async (t) => {
+  const { calls, storage } = mockHost(t, accountResponse(55),
+    reply({ code: 200, playlist: [{ id: 22, userId: 55, specialType: 5 }] }),
+    reply({ code: 200, data: [{ songInfo: { id: 42 } }, { songInfo: { id: 43 } }] }),
+  );
+  storage.set('cookies', { MUSIC_U: 'mock-heartbeat-station' });
+  const { station, dislike } = await import('../index.js');
+  const batch = await station({ id: 'heartbeat', seed: '42' });
+  assert.deepEqual(batch.tracks.map(({ id }) => id), ['42', '43']);
+  assert.equal(calls[2].url.pathname, '/eapi/playmode/intelligence/list');
+  assert.equal(calls[2].params.playlistId, '22');
+  await assert.rejects(dislike({ id: '42', station: 'heartbeat' }), { code: 'unsupported' });
+});
+
+test('adding and removing a song refreshes the affected playlist after the server reply', async (t) => {
+  const { calls, storage } = mockHost(t, accountResponse(56),
+    reply({ code: 200 }), reply({ code: 200 }), reply({ code: 400, message: 'fixture failure' }),
+  );
+  const invalidations = [];
+  globalThis.host.cache = { invalidate: paths => invalidations.push(paths) };
+  storage.set('cookies', { MUSIC_U: 'mock-playlist-edit' });
+  const { addToPlaylist, removeFromPlaylist } = await import('../index.js');
+  await addToPlaylist({ id: '22', trackIds: ['42'] });
+  await removeFromPlaylist({ id: '22', trackIds: ['42'] });
+  await assert.rejects(addToPlaylist({ id: '22', trackIds: ['43'] }), /fixture failure/);
+  assert.deepEqual(calls.slice(1).map(({ params }) => params.op), ['add', 'del', 'add']);
+  assert.deepEqual(invalidations, ['lyrics', ['library/playlists', 'playlist/22'], ['library/playlists', 'playlist/22']]);
+});
+
+test('upgrading refreshes old line-only lyrics once even without an account', async (t) => {
+  mockHost(t);
+  const invalidations = [];
+  globalThis.host.cache = { invalidate: path => invalidations.push(path) };
+  const { account } = await import('../index.js');
+  assert.equal(await account(), null);
+  assert.equal(await account(), null);
+  assert.deepEqual(invalidations, ['lyrics']);
 });

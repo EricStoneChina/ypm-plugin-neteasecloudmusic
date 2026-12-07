@@ -6,6 +6,10 @@
 
 播放器插件代码和翻译源自上游 v1.3.0，提交 `997adb1de34f5e164897be46189c7326e1e485bf`。本仓库在此基础上更改了插件清单、登录和会话处理，并添加离线测试。上游版权和 MIT 许可见 [LICENSE](LICENSE)。[固定源码](https://github.com/aliuxq/ypm-plugin-netease/tree/997adb1de34f5e164897be46189c7326e1e485bf)
 
+## 后续功能的协议参考
+
+心动模式参考 [youradoptyd/ypm-plugin-netease v1.4.0](https://github.com/youradoptyd/ypm-plugin-netease/blob/fc4aba8e1eb5139987c8460d2c153f98aa143c71/index.js#L1012-L1081) 中的请求与响应格式。逐字歌词与歌单排序请求参考 [NeteaseCloudMusicApiEnhanced v4.42.0](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced/tree/v4.42.0/module) 的接口定义。这些功能由本项目实现。
+
 ## 1. lymzzyh/ypm-plugin-netease
 
 - 仓库：https://github.com/lymzzyh/ypm-plugin-netease
