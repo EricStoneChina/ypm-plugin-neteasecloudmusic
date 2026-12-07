@@ -1,0 +1,8 @@
+{
+  "name": "ypm-plugin-neteasecloudmusic",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

@@ -1,0 +1,268 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+
+const pluginRoot = new URL('../', import.meta.url);
+const apiOrigin = 'https://interface.music.163.com';
+const streamPath = '/eapi/song/enhance/player/url/v1';
+const lyricPath = '/eapi/song/lyric';
+const searchPath = '/eapi/cloudsearch/pc';
+
+function reply(result, cookies = []) {
+  return {
+    ok: true,
+    status: 200,
+    json: async () => result,
+    headers: { getSetCookie: () => cookies },
+  };
+}
+
+function deferredResponse() {
+  let resolve;
+  const promise = new Promise((release) => { resolve = release; });
+  return { promise, resolve };
+}
+
+function mockHost(t, ...responses) {
+  const data = new Map();
+  const calls = [];
+  const storage = {
+    get: (key) => structuredClone(data.get(key) ?? null),
+    set: (key, value) => data.set(key, structuredClone(value)),
+    remove: (key) => data.delete(key),
+  };
+  const originalHost = Object.getOwnPropertyDescriptor(globalThis, 'host');
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    if (originalHost) Object.defineProperty(globalThis, 'host', originalHost);
+    else delete globalThis.host;
+    globalThis.fetch = originalFetch;
+    assert.equal(calls.length, responses.length, 'unexpected number of HTTP requests');
+    for (const request of calls) {
+      assert.equal(request.url.origin, apiOrigin);
+      assert.equal(request.method, 'POST');
+    }
+  });
+
+  globalThis.host = {
+    storage,
+    setting: () => '',
+    language: () => 'zh-CN',
+    t: (message) => message,
+    crypto: {
+      md5: () => '0'.repeat(32),
+      // The test host encodes the input as hex so the fetch mock can inspect the payload.
+      aesEcbEncrypt: (_key, message) => Buffer.from(message).toString('hex'),
+    },
+    spawn: () => assert.fail('plugin tried to launch an external process'),
+  };
+
+  globalThis.fetch = async (input, options) => {
+    const url = new URL(input);
+    const index = calls.length;
+    const request = { url, method: options.method, cookie: options.headers.Cookie };
+    calls.push(request);
+    const message = Buffer.from(options.body.get('params'), 'hex').toString('utf8');
+    const { header, e_r, ...params } = JSON.parse(message.slice(message.indexOf('{'), message.lastIndexOf('}') + 1));
+    request.params = params;
+    assert.ok(index < responses.length, `unexpected request for ${url.href}`);
+    return responses[index];
+  };
+
+  return { calls, storage };
+}
+
+async function checkLocalModules(url, seen = new Set()) {
+  if (seen.has(url.href)) return;
+  seen.add(url.href);
+  const source = await readFile(url, 'utf8');
+  // Cover the literal imports used by the plugin, including local dependencies of the entry.
+  const imports = /(?:^|\n)\s*(?:import\s+(?:[\w$*,{}\s]+?\s+from\s+)?|export\s+(?:\*|\{[^}]*\})(?:\s+as\s+[\w$]+)?\s+from\s+)["']([^"']+)["']/g;
+  const dynamicImports = /\bimport\s*\(\s*["']([^"']+)["']/g;
+  for (const [, specifier] of [...source.matchAll(imports), ...source.matchAll(dynamicImports)]) {
+    assert.match(specifier, /^\.\.?\//, `${url.pathname} must use local modules`);
+    await checkLocalModules(new URL(specifier, url), seen);
+  }
+}
+
+test('manifest declares the standalone YesPlayMusic 3.x stream plugin', async () => {
+  const manifest = JSON.parse(await readFile(new URL('plugin.json', pluginRoot), 'utf8'));
+  assert.equal(manifest.id, 'ericstone.neteasecloudmusic');
+  assert.equal(manifest.minAppVersion, '3.0.0');
+  assert.equal(manifest.main, 'index.js');
+  assert.equal(manifest.playback, 'stream');
+  assert.ok(manifest.permissions?.network?.includes('interface.music.163.com'));
+  assert.equal(manifest.permissions?.process, undefined);
+  assert.equal(manifest.settings.some(({ key }) => key === 'cookie'), false);
+  await checkLocalModules(new URL(manifest.main, pluginRoot));
+
+  const plugin = await import('../index.js');
+  for (const name of ['search', 'stream', 'lyrics']) assert.equal(typeof plugin[name], 'function', name);
+});
+
+test('search maps song metadata and indicates more results', async (t) => {
+  const { calls } = mockHost(t, reply({
+    code: 200,
+    result: {
+      songCount: 12,
+      songs: [{
+        id: 42,
+        name: '离线样例',
+        ar: [{ id: 7, name: '测试歌手' }],
+        al: { id: 11, name: '测试专辑', picUrl: 'http://cover.example.test/album.png' },
+        dt: 123_000,
+      }],
+    },
+  }));
+  const { search } = await import('../index.js');
+  const result = await search({ query: '离线样例', kind: 'tracks', offset: 10 });
+
+  assert.equal(calls[0].url.pathname, searchPath);
+  assert.deepEqual(calls[0].params, { s: '离线样例', type: 1, limit: 50, offset: 10, total: true });
+  assert.equal(result.total, 12);
+  assert.equal(result.more, true);
+  assert.equal(result.tracks.length, 1);
+  const [track] = result.tracks;
+  assert.equal(track.id, '42');
+  assert.equal(track.name, '离线样例');
+  assert.equal(track.duration, 123_000);
+  assert.equal(track.artists[0].id, '7');
+  assert.equal(track.album.id, '11');
+  assert.equal(track.album.imageUrl, 'https://cover.example.test/album.png?param=512y512');
+});
+
+test('stream skips a preview and returns the full stream from a lower quality', async (t) => {
+  const { calls } = mockHost(t,
+    reply({ code: 200, data: [{ url: 'https://audio.example.test/preview.mp3', freeTrialInfo: { start: 0, end: 30 } }] }),
+    reply({ code: 200, data: [{ url: 'http://audio.example.test/full.mp3', type: 'MP3', level: 'standard', br: 128_000, size: 1_024 }] }),
+  );
+  const { stream } = await import('../index.js');
+  assert.deepEqual(await stream({ id: '42', quality: 'high' }), {
+    url: 'https://audio.example.test/full.mp3',
+    type: 'mp3',
+    quality: 'standard',
+    bitRate: 128,
+    size: 1_024,
+  });
+  assert.deepEqual(calls.map(({ url }) => url.pathname), [streamPath, streamPath]);
+  assert.deepEqual(calls.map(({ params }) => [JSON.parse(params.ids), params.level]), [
+    [[42], 'exhigh'],
+    [[42], 'standard'],
+  ]);
+});
+
+test('stream reports unavailable when the last quality only offers a preview', async (t) => {
+  const { calls } = mockHost(t, reply({
+    code: 200,
+    data: [{ url: 'https://audio.example.test/preview.mp3', freeTrialInfo: { start: 0, end: 30 } }],
+  }));
+  const { stream } = await import('../index.js');
+  await assert.rejects(stream({ id: '42', quality: 'standard' }), { code: 'unavailable' });
+  assert.equal(calls[0].url.pathname, streamPath);
+});
+
+test('stream reports unavailable for missing URLs and empty song-source data', async (t) => {
+  const { calls } = mockHost(t,
+    reply({ code: 200, data: [{ url: null }] }),
+    reply({ code: 200, data: [] }),
+  );
+  const { stream } = await import('../index.js');
+  await assert.rejects(stream({ id: '42', quality: 'high' }), { code: 'unavailable' });
+  assert.deepEqual(calls.map(({ url }) => url.pathname), [streamPath, streamPath]);
+});
+
+test('lyrics returns the original text and optional translation', async (t) => {
+  const lrc = '[00:01.00]离线歌词';
+  const translation = '[00:01.00]Offline lyric';
+  const { calls } = mockHost(t,
+    reply({ code: 200, lrc: { lyric: lrc }, tlyric: { lyric: translation } }),
+    reply({ code: 200 }),
+  );
+  const { lyrics } = await import('../index.js');
+
+  assert.deepEqual(await lyrics({ id: '42' }), { lrc, translation });
+  const empty = await lyrics({ id: '43' });
+  assert.equal(empty.lrc, '');
+  assert.equal(empty.translation, undefined);
+  assert.deepEqual(calls.map(({ url, params }) => [url.pathname, params.id]), [
+    [lyricPath, '42'],
+    [lyricPath, '43'],
+  ]);
+});
+
+test('a delayed Set-Cookie cannot restore a session after signOut', async (t) => {
+  const delayed = deferredResponse();
+  const { calls, storage } = mockHost(t, delayed.promise);
+  const { signOut } = await import('../index.js');
+  const { api } = await import('../client.js');
+  storage.set('cookies', { MUSIC_U: 'mock-before-signout' });
+
+  const oldRequest = api('/api/song/lyric', { id: '42' });
+  await signOut();
+  const result = { code: 200, lrc: { lyric: 'delayed response' } };
+  delayed.resolve(reply(result, ['MUSIC_U=mock-stale; Path=/']));
+
+  assert.deepEqual(await oldRequest, result);
+  assert.match(calls[0].cookie, /(?:^|; )MUSIC_U=mock-before-signout(?:;|$)/);
+  assert.equal(storage.get('cookies'), null);
+});
+
+test('a delayed Set-Cookie cannot change a new session after resetSession', async (t) => {
+  const delayed = deferredResponse();
+  const { calls, storage } = mockHost(t,
+    delayed.promise,
+    reply({ code: 200 }, ['MUSIC_U=mock-new-rotated; Path=/']),
+  );
+  const { api, resetSession } = await import('../client.js');
+  storage.set('cookies', { MUSIC_U: 'mock-old' });
+
+  const oldRequest = api('/api/song/lyric', { id: '42' });
+  resetSession();
+  storage.set('cookies', { MUSIC_U: 'mock-new', __csrf: 'mock-new-csrf' });
+  try {
+    await api('/api/song/lyric', { id: '43' });
+  } finally {
+    delayed.resolve(reply({ code: 200 }, [
+      'MUSIC_U=mock-stale; Path=/',
+      '__csrf=mock-stale-csrf; Path=/',
+    ]));
+    await oldRequest;
+  }
+
+  assert.match(calls[0].cookie, /(?:^|; )MUSIC_U=mock-old(?:;|$)/);
+  assert.match(calls[1].cookie, /(?:^|; )MUSIC_U=mock-new(?:;|$)/);
+  assert.deepEqual(storage.get('cookies'), { MUSIC_U: 'mock-new-rotated', __csrf: 'mock-new-csrf' });
+});
+
+test('QR sign-in persists the session only after account verification', async (t) => {
+  const verification = deferredResponse();
+  const verificationStarted = deferredResponse();
+  const { calls, storage } = mockHost(t,
+    reply({ code: 200, unikey: 'mock-qr' }),
+    reply({ code: 803 }, ['MUSIC_U=mock-approved; Path=/']),
+    verification.promise,
+  );
+  const fetchMock = globalThis.fetch;
+  globalThis.fetch = (url, options) => {
+    const response = fetchMock(url, options);
+    if (new URL(url).pathname === '/eapi/w/nuser/account/get') verificationStarted.resolve();
+    return response;
+  };
+  const originalTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (callback, delay, ...args) =>
+    originalTimeout(callback, delay === 2000 ? 0 : delay, ...args);
+  t.after(() => { globalThis.setTimeout = originalTimeout; });
+
+  const prompts = [];
+  globalThis.host.signInPrompt = (prompt) => prompts.push(prompt);
+  const { signIn } = await import('../index.js');
+  const signingIn = signIn();
+  await verificationStarted.promise;
+  assert.equal(storage.get('cookies'), null);
+  verification.resolve(reply({ code: 200, profile: { userId: 12, nickname: '测试账号' } }));
+
+  assert.deepEqual(await signingIn, { id: '12', name: '测试账号', imageUrl: '' });
+  assert.equal(prompts[0].qr, 'https://music.163.com/login?codekey=mock-qr');
+  assert.match(calls[2].cookie, /MUSIC_U=mock-approved/);
+  assert.deepEqual(storage.get('cookies'), { MUSIC_U: 'mock-approved' });
+});
