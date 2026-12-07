@@ -2,15 +2,40 @@
 
 适用于 YesPlayMusic 3.x 的社区音乐源插件。登录后可访问自己的网易云音乐库。插件运行在 YesPlayMusic 内置的 QuickJS 中。
 
+**[下载安装 ZIP](https://github.com/EricStoneChina/ypm-plugin-neteasecloudmusic/releases/latest)** · [下载 YesPlayMusic](https://github.com/qier222/YesPlayMusic/releases/latest)
+
 ## 安装
 
+需要 **YesPlayMusic 3.0.0 或更新版本**。推荐使用 **3.1.1 或更新版本**，目前已在 Windows 3.1.1 验证。歌单拖动排序需要 3.1 提供的界面入口。
+
+### 方式一 · 粘贴 GitHub 仓库链接
+
 1. 打开 **YesPlayMusic → 设置 → 插件 → 安装插件**。
-2. 输入 `https://github.com/EricStoneChina/ypm-plugin-neteasecloudmusic` 并确认安装。
-3. 从左下角头像切换到「网易云音乐」。在插件账号一栏点「登录」，使用网易云音乐 App 扫码并确认。
+2. 粘贴以下地址，点 **下一步**。
 
-清单最低版本为 3.0.0。推荐使用已验证的 Windows 3.1.1，歌单拖动排序需要 3.1 提供的界面入口。仓库地址遇到 GitHub 限流时，可以下载插件 ZIP，在插件安装弹窗中选择「从 .zip 文件安装」。
+   ```text
+   https://github.com/EricStoneChina/ypm-plugin-neteasecloudmusic
+   ```
 
-若要使用网页授权，在插件设置中将 **登录方式** 改为 **网易云网页登录**，再点登录。在播放器弹出的网易云官网里使用网页提供的登录方式。网页窗口打不开或授权未完成时，可以把设置切回扫码。Windows 和 Linux 的网页登录建议使用 YesPlayMusic 3.1 或更新版本。
+3. 确认显示的插件为 **网易云音乐**，查看权限后点 **安装**。
+
+如果弹窗提示「GitHub 暂时拒绝了请求」，可以直接改用下面的 ZIP 安装方式。
+
+### 方式二 · 下载 ZIP 安装
+
+1. 打开 [最新发布页](https://github.com/EricStoneChina/ypm-plugin-neteasecloudmusic/releases/latest)，在 **Assets** 中下载 `ypm-plugin-neteasecloudmusic-版本号.zip`。
+2. 在 **设置 → 插件 → 安装插件** 的弹窗底部点 **从 .zip 文件安装…**，选中下载的 ZIP 并确认。通过这个入口安装可以直接选择 ZIP 文件。
+3. 如果播放器没有 ZIP 安装入口，解压后选择 **从本地文件夹安装…**，选中包含 `plugin.json` 的文件夹。
+
+### 安装后 · 切换音源并登录
+
+1. 在 **设置 → 插件 → 音乐来源** 切换到 **网易云音乐**，也可以用播放器左下角的头像切换。如果列表里有多个同名插件，在已安装列表中找到 ID 为 `ericstone.neteasecloudmusic` 的版本。
+2. 可以先搜索并播放一首公开歌曲。要访问红心、个人歌单和云盘，在插件账号一栏点 **登录**，使用网易云音乐 App 扫码并在手机上确认。
+3. 若要改用网页登录，在插件设置将 **登录方式** 改为 **网易云网页登录**，再点登录。在弹出的网易云官网完成授权即可。Windows 和 Linux 建议使用 YesPlayMusic 3.1 或更新版本。网页窗口打不开时，可以切回扫码。
+
+### 更新
+
+如果插件卡片上显示 **更新**，点该按钮并确认。也可以下载新版安装 ZIP，再按方式二导入同一个插件。若更新弹窗要求确认新增权限，请核对后继续。
 
 ## 当前功能
 
