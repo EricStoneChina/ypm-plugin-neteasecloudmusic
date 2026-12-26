@@ -267,9 +267,9 @@ test('QR sign-in persists the session only after account verification', async (t
   assert.deepEqual(storage.get('cookies'), { MUSIC_U: 'mock-approved' });
 });
 
-function playlistResponse(ids, songs = ids.map(id => ({ id })), owner = 0) {
+function playlistResponse(ids, songs = ids.map(id => ({ id })), owner = 0, id = 22) {
   return reply({ code: 200, playlist: {
-    id: 22, name: 'Fixture playlist', creator: { userId: owner }, trackCount: ids.length,
+    id, name: 'Fixture playlist', creator: { userId: owner }, trackCount: ids.length,
     trackIds: ids.map(id => ({ id })), tracks: songs,
   } });
 }
@@ -336,6 +336,96 @@ test('playlist reorder rejects an order that changed on another device', async (
   const { playlist, movePlaylistTrack } = await import('../index.js');
   await playlist({ id: '22' });
   await assert.rejects(movePlaylistTrack({ id: '22', from: 0, to: 2 }), /顺序已变化/);
+});
+
+test('playlist reorder rejects overlap both before and after validation, then accepts a retry', async (t) => {
+  const check = deferredResponse();
+  const write = deferredResponse();
+  const { calls, storage } = mockHost(t, accountResponse(71),
+    playlistResponse([1, 2, 3], undefined, 71), check.promise, write.promise,
+    playlistResponse([2, 3, 1], [], 71), reply({ code: 200 }),
+  );
+  storage.set('cookies', { MUSIC_U: 'fixture-overlap' });
+  const { playlist, movePlaylistTrack } = await import('../index.js');
+  await playlist({ id: '22' });
+  const first = movePlaylistTrack({ id: '22', from: 0, to: 2 });
+  const again = () => movePlaylistTrack({ id: 22, from: 1, to: 0 });
+  await assert.rejects(again(), /正在排序.*重试/);
+  assert.equal(calls.length, 3);
+  check.resolve(playlistResponse([1, 2, 3], [], 71));
+  await new Promise(setImmediate);
+  assert.equal(calls[3].params.op, 'update');
+  await assert.rejects(again(), /正在排序.*重试/);
+  assert.equal(calls.filter(c => c.params.op === 'update').length, 1);
+  write.resolve(reply({ code: 200 }));
+  await first;
+  await again();
+  assert.equal(calls[5].params.trackIds, '["3","2","1"]');
+});
+
+test('playlist reorder releases its guard after validation and update failures', async (t) => {
+  const detail = playlistResponse([1, 2], [], 72);
+  const failed = reply({ code: 500, message: 'fixture error' });
+  const { calls, storage } = mockHost(t, accountResponse(72),
+    playlistResponse([1, 2], undefined, 72), failed, detail, failed, detail, reply({ code: 200 }),
+  );
+  storage.set('cookies', { MUSIC_U: 'fixture-retry' });
+  const { playlist, movePlaylistTrack } = await import('../index.js');
+  await playlist({ id: '22' });
+  const move = () => movePlaylistTrack({ id: '22', from: 0, to: 1 });
+  await assert.rejects(move(), /fixture error/);
+  await assert.rejects(move(), /fixture error/);
+  await move();
+  assert.equal(calls[6].params.trackIds, '["2","1"]');
+});
+
+test('playlist reorder on another playlist can finish while metadata is pending', async (t) => {
+  const check = deferredResponse();
+  const { calls, storage } = mockHost(t, accountResponse(73),
+    playlistResponse([1, 2], undefined, 73), playlistResponse([3, 4], undefined, 73, 23),
+    check.promise, playlistResponse([3, 4], [], 73, 23), reply({ code: 200 }), reply({ code: 200 }),
+    playlistResponse([4, 3], [], 73, 23), reply({ code: 200 }),
+  );
+  const invalidated = [];
+  globalThis.host.cache = { invalidate: paths => invalidated.push(paths) };
+  storage.set('cookies', { MUSIC_U: 'fixture-independent' });
+  const { playlist, movePlaylistTrack } = await import('../index.js');
+  await playlist({ id: '22' });
+  await playlist({ id: '23' });
+  const move = id => movePlaylistTrack({ id, from: 0, to: 1 });
+  const first = move('22');
+  await move('23');
+  assert.equal(calls[5].params.pid, '23');
+  check.resolve(playlistResponse([1, 2], [], 73));
+  await first;
+  assert.equal(calls[6].params.pid, '22');
+  assert.deepEqual(invalidated.slice(-2), [['playlist/23'], ['playlist/22']]);
+  await move('23');
+  assert.equal(calls[8].params.trackIds, '["3","4"]');
+});
+
+test('playlist reorder is scoped to the account and late success cannot overwrite its replacement', async (t) => {
+  const write = deferredResponse();
+  const { calls, storage } = mockHost(t, accountResponse(74),
+    playlistResponse([1, 2], undefined, 74), playlistResponse([1, 2], [], 74), write.promise,
+    accountResponse(75), playlistResponse([3, 4], undefined, 75), playlistResponse([3, 4], [], 75),
+    reply({ code: 200 }), playlistResponse([4, 3], [], 75), reply({ code: 200 }),
+  );
+  storage.set('cookies', { MUSIC_U: 'fixture-left' });
+  const { playlist, movePlaylistTrack, signOut } = await import('../index.js');
+  const move = () => movePlaylistTrack({ id: '22', from: 0, to: 1 });
+  await playlist({ id: '22' });
+  const old = move();
+  await new Promise(setImmediate);
+  assert.equal(calls[3].params.trackIds, '["2","1"]');
+  await signOut();
+  storage.set('cookies', { MUSIC_U: 'fixture-right' });
+  await playlist({ id: '22' });
+  await move();
+  write.resolve(reply({ code: 200 }));
+  await old;
+  await move();
+  assert.equal(calls[9].params.trackIds, '["3","4"]');
 });
 
 test('session expiry clears credentials and blocks subsequent library writes', async (t) => {

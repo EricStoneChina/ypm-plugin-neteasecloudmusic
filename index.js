@@ -937,6 +937,8 @@ export async function playlists() {
 }
 
 const playlistOrders = new Map();
+// 同一宿主实例内，多个异步调用可以在等待服务器时交错执行。
+const pendingMoves = new Set();
 
 async function playlistMetadata(id, limit) {
   const result = await api("/api/v6/playlist/detail", { id, n: limit, s: 8 }, { timeout: 9_000 });
@@ -1069,30 +1071,46 @@ export async function removeFromPlaylist({ id, trackIds }) {
 
 export async function movePlaylistTrack({ id, from, to }) {
   requireMusic(id);
+  const epoch = sessionRevision();
   const uid = await myId();
+  const sameAccount = () => epoch === sessionRevision() && uid === me?.id;
+  if (!sameAccount()) fail("failed", "请重新打开歌单后再排序");
   const key = String(id);
-  const stamp = libraryStamp();
-  const expected = playlistOrders.get(key);
-  if (expected?.stamp !== stamp) fail("failed", "请重新打开歌单后再排序");
-  const { playlist } = await playlistMetadata(id, 0);
-  const item = model.playlist(playlist, uid);
-  if (!item.mine || item.fixed) fail("failed", "这个歌单不支持排序");
-  const ids = playlistEntries(playlist).map((entry) => String(entry.id));
-  if (libraryStamp() !== stamp || Number(playlist.trackCount) > ids.length ||
-      ids.length !== expected.ids.length || ids.some((itemId, i) => itemId !== expected.ids[i])) {
+  const moveKey = JSON.stringify([uid, key]);
+  if (pendingMoves.has(moveKey)) fail("failed", "歌单正在排序，请稍后重试");
+  pendingMoves.add(moveKey);
+  try {
+    const expected = playlistOrders.get(key);
+    if (expected?.stamp !== libraryStamp()) fail("failed", "请重新打开歌单后再排序");
+    const { playlist } = await playlistMetadata(id, 0);
+    if (!sameAccount()) fail("failed", "请重新打开歌单后再排序");
+    const item = model.playlist(playlist, uid);
+    if (!item.mine || item.fixed) fail("failed", "这个歌单不支持排序");
+    const ids = playlistEntries(playlist).map((entry) => String(entry.id));
+    if (expected.stamp !== libraryStamp() || Number(playlist.trackCount) > ids.length ||
+        ids.length !== expected.ids.length || ids.some((itemId, i) => itemId !== expected.ids[i])) {
+      clearLibraryCache(`playlist/${id}`);
+      fail("failed", "歌单顺序已变化，请重新打开后再排序");
+    }
+    if (![from, to].every((position) => Number.isInteger(position) && position >= 0 && position < ids.length)) {
+      fail("failed", "歌单曲目位置无效");
+    }
+    if (from === to) return;
+    const [moved] = ids.splice(from, 1);
+    ids.splice(to, 0, moved);
+    await api("/api/playlist/manipulate/tracks", { pid: id, trackIds: JSON.stringify(ids), op: "update" });
+    if (!sameAccount()) return;
+    const before = libraryStamp();
     clearLibraryCache(`playlist/${id}`);
-    fail("failed", "歌单顺序已变化，请重新打开后再排序");
+    // 只变更了本歌单。其他歌单（包括正在核对顺序的请求）仍使用原来的曲目快照。
+    const after = libraryStamp();
+    for (const [other, order] of playlistOrders) {
+      if (other !== key && order.stamp === before) order.stamp = after;
+    }
+    if (expected.stamp === before) playlistOrders.set(key, { stamp: after, ids });
+  } finally {
+    pendingMoves.delete(moveKey);
   }
-  if (![from, to].every((position) => Number.isInteger(position) && position >= 0 && position < ids.length)) {
-    fail("failed", "歌单曲目位置无效");
-  }
-  if (from === to) return;
-  const [moved] = ids.splice(from, 1);
-  ids.splice(to, 0, moved);
-  await api("/api/playlist/manipulate/tracks", { pid: id, trackIds: JSON.stringify(ids), op: "update" });
-  const stillCurrent = stamp === libraryStamp();
-  clearLibraryCache(`playlist/${id}`);
-  if (stillCurrent) playlistOrders.set(key, { stamp: libraryStamp(), ids });
 }
 
 // ── 播放 ──

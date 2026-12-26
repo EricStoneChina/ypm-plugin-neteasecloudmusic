@@ -11,6 +11,7 @@
   "歌曲已不可用": "Song unavailable",
   "歌单曲目读取超时，请重试": "Loading playlist tracks timed out. Please retry",
   "网易云未返回完整歌单，请重试": "NetEase returned an incomplete playlist. Please retry",
+  "歌单正在排序，请稍后重试": "Reordering this playlist. Try again shortly.",
   "请重新打开歌单后再排序": "Reopen the playlist before reordering tracks",
   "这个歌单不支持排序": "Tracks in this playlist cannot be reordered",
   "歌单顺序已变化，请重新打开后再排序": "The playlist order changed. Reopen it before reordering tracks",
